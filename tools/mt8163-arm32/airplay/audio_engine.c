@@ -80,6 +80,17 @@
 #define AIRPLAY_ACK_GRACE_READS 24U
 #define MEDIA_DUCK_Q15 8231
 /*
+ * Residual media level while music, AirPlay and Sendspin are ducked under a
+ * higher-priority bus, as a Q15 multiplier of the normal gain.  The compiled
+ * default keeps the stock ~25 percent; audiod can publish duck.volume beside
+ * master.volume (a decimal 0..100, the same form as reply.volume) to give the
+ * owner a level, where 0 mutes media fully while ducked.  The file is read
+ * once per period beside the reply level; absent or invalid keeps the
+ * default.  Alarms still mute media outright regardless of this level.
+ */
+#define DUCK_VOLUME_FILE "duck.volume"
+static int32_t duck_gain_q15 = MEDIA_DUCK_Q15;
+/*
  * One visualizer frame per 2048-frame period (~23.4 frames/s, ~42.7 ms).  The
  * LED daemon re-renders every 33 ms from the latest frame, so a slower cadence
  * left beat phase and onsets visibly stepped.  The send is a zero-wait,
@@ -1377,6 +1388,47 @@ static void apply_reply_volume(const char *root)
 		reply_target_q15 = logical_master_gain(reply_volume_percent);
 }
 
+/* A decimal 0..100 file like reply.volume, or -1 absent/invalid. */
+static int read_percent_file(const char *root, const char *name)
+{
+	char path[256], text[16], *end;
+	struct stat st;
+	int fd, n;
+	long value;
+
+	n = snprintf(path, sizeof(path), "%s/%s", root, name);
+	if (n < 0 || n >= (int)sizeof(path))
+		return -1;
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size <= 0 || st.st_size >= (off_t)sizeof(text)) {
+		close(fd);
+		return -1;
+	}
+	n = (int)read(fd, text, (size_t)st.st_size);
+	close(fd);
+	if (n != st.st_size)
+		return -1;
+	text[n] = '\0';
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (errno || end == text || (*end != '\n' && *end != '\0') ||
+	    (*end == '\n' && end[1] != '\0') || value < 0 || value > 100)
+		return -1;
+	return (int)value;
+}
+
+/* Refresh the duck level once per period, beside the reply read. */
+static void apply_duck_level(const char *root)
+{
+	int percent = read_percent_file(root, DUCK_VOLUME_FILE);
+
+	duck_gain_q15 = percent < 0 ? MEDIA_DUCK_Q15
+				  : (int32_t)((percent * 32768) / 100);
+}
+
 static int reply_bus(unsigned int source)
 {
 	return source == SOURCE_SYSTEM || source == SOURCE_ANNOUNCEMENT;
@@ -1858,6 +1910,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 	ap->gain_q15 = ap->airplay_last_gain;
 	sources[SOURCE_MEDIA].gain_q15 = read_media_gain(root);
 	apply_reply_volume(root);
+	apply_duck_level(root);
 	return received_any;
 }
 
@@ -2068,7 +2121,7 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
 			gain = 0;
 		else if ((source == SOURCE_MEDIA || source == SOURCE_AIRPLAY) &&
 			 higher_priority)
-			gain = (gain * MEDIA_DUCK_Q15) >> 15;
+			gain = (gain * duck_gain_q15) >> 15;
 		mixed += (int32_t)(((int64_t)mono * gain) >> 15);
 	}
 	/*
@@ -2086,7 +2139,7 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
 		if (alarm_active)
 			gain = 0;
 		else if (higher_priority)
-			gain = (gain * MEDIA_DUCK_Q15) >> 15;
+			gain = (gain * duck_gain_q15) >> 15;
 		mixed += (int32_t)(((int64_t)mono * gain) >> 15);
 	}
 	return mixed;
