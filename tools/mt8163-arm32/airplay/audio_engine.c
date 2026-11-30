@@ -90,6 +90,11 @@
  */
 #define DUCK_VOLUME_FILE "duck.volume"
 static int32_t duck_gain_q15 = MEDIA_DUCK_Q15;
+/* Presence of this regular file ducks media as if a priority bus had
+ * audio: esphomed's voice-turn hold, so a turn does not need filler
+ * frames on the shared system bus. */
+#define VOICE_HOLD_FILE "voice.hold"
+static int voice_hold;
 /*
  * One visualizer frame per 2048-frame period (~23.4 frames/s, ~42.7 ms).  The
  * LED daemon re-renders every 33 ms from the latest frame, so a slower cadence
@@ -1046,7 +1051,7 @@ static int higher_priority_active(const struct source_bus *sources)
 
 	return sources[SOURCE_SYSTEM].received >= period_bytes ||
 		sources[SOURCE_ANNOUNCEMENT].received >= period_bytes ||
-		sources[SOURCE_ALARM].received >= period_bytes;
+		sources[SOURCE_ALARM].received >= period_bytes || voice_hold;
 }
 
 static int source_period_ready(const struct source_bus *source);
@@ -1427,6 +1432,24 @@ static void apply_duck_level(const char *root)
 
 	duck_gain_q15 = percent < 0 ? MEDIA_DUCK_Q15
 				  : (int32_t)((percent * 32768) / 100);
+}
+
+/*
+ * Voice-turn hold: while a voice turn waits on the mic or the remote
+ * assistant (no reply audio yet), esphomed marks voice.hold so media stays
+ * ducked for the whole turn instead of a client writing filler frames into
+ * the shared system bus.  Presence of the regular file is the flag; content
+ * is ignored.  Checked once per period beside the duck level.
+ */
+static void apply_voice_hold(const char *root)
+{
+	char path[256];
+	struct stat st;
+	int n;
+
+	n = snprintf(path, sizeof(path), "%s/%s", root, VOICE_HOLD_FILE);
+	voice_hold = n > 0 && n < (int)sizeof(path) &&
+		stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static int reply_bus(unsigned int source)
@@ -1911,6 +1934,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 	sources[SOURCE_MEDIA].gain_q15 = read_media_gain(root);
 	apply_reply_volume(root);
 	apply_duck_level(root);
+	apply_voice_hold(root);
 	return received_any;
 }
 
@@ -2095,7 +2119,7 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
     int higher_priority =
         source_period_ready(&sources[SOURCE_SYSTEM]) ||
         source_period_ready(&sources[SOURCE_ANNOUNCEMENT]) ||
-        source_period_ready(&sources[SOURCE_ALARM]);
+        source_period_ready(&sources[SOURCE_ALARM]) || voice_hold;
     int alarm_active = source_period_ready(&sources[SOURCE_ALARM]);
     int32_t mixed = 0;
     unsigned int source;
