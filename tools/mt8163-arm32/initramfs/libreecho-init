@@ -592,6 +592,124 @@ if ! setup_pstore; then
     log pstore-mount-failed
 fi
 
+# Written boot log.  ramoops only survives a warm reset: it is gone once power
+# is removed, and on the fixed-a boot store (issue #231) a kernel that cannot
+# finish booting can only be left through recovery, which takes a power cycle.
+# So every boot also writes the kernel log and this script's log to a file on
+# the cache partition, which LibreEcho does not otherwise use and which
+# recovery mounts as /cache.  The last eight boots are kept in
+# /cache/libreecho-bootlog/boot-<n>.log.
+# The writer runs in the background and never holds the boot up: it waits for
+# the eMMC on its own, is found by partition name rather than number, and gives
+# up quietly if the partition is missing or does not mount.  It never formats
+# or repairs anything.  A log that is absent after a failed boot therefore
+# means the kernel never ran this script or never brought the eMMC up.
+BOOTLOG_MOUNT=/bootlog
+BOOTLOG_KEEP=8
+BOOTLOG_STOP=/tmp/bootlog.stop
+bootlog_find_cache()
+{
+    for bl_uevent in ${BOOTLOG_SYS:-/sys/class/block}/mmcblk0p*/uevent; do
+        [ -r "$bl_uevent" ] || continue
+        $BB grep -qx 'PARTNAME=cache' "$bl_uevent" 2>/dev/null || continue
+        bl_sys=${bl_uevent%/uevent}
+        bl_devno=$($BB cat "$bl_sys/dev" 2>/dev/null)
+        case "$bl_devno" in
+            ''|*[!0-9:]*|*:*:*) return 1 ;;
+        esac
+        printf '%s %s\n' "${bl_sys##*/}" "$bl_devno"
+        return 0
+    done
+    return 1
+}
+# bootlog_begin <dir>: pick this boot's number, drop logs older than the last
+# BOOTLOG_KEEP and print the path of this boot's file.
+bootlog_begin()
+{
+    bl_dir=$1
+    $BB mkdir -p "$bl_dir" || return 1
+    $BB chmod 0700 "$bl_dir" 2>/dev/null
+    bl_n=$($BB cat "$bl_dir/seq" 2>/dev/null)
+    case "$bl_n" in
+        ''|*[!0-9]*) bl_n=0 ;;
+    esac
+    [ "${#bl_n}" -le 9 ] || bl_n=0
+    bl_n=$((bl_n + 1))
+    printf '%s\n' "$bl_n" > "$bl_dir/seq.tmp" && $BB mv "$bl_dir/seq.tmp" "$bl_dir/seq" || return 1
+    for bl_old in "$bl_dir"/boot-*.log "$bl_dir"/boot-*.log.tmp; do
+        [ -f "$bl_old" ] || continue
+        case "$bl_old" in
+            *.tmp) $BB rm -f "$bl_old"; continue ;;
+        esac
+        bl_old_n=${bl_old##*/boot-}
+        bl_old_n=${bl_old_n%%.*}
+        case "$bl_old_n" in
+            ''|*[!0-9]*) $BB rm -f "$bl_old"; continue ;;
+        esac
+        [ "$bl_old_n" -gt $((bl_n - BOOTLOG_KEEP)) ] && [ "$bl_old_n" -lt "$bl_n" ] ||
+            $BB rm -f "$bl_old"
+    done
+    printf '%s\n' "$bl_dir/boot-$bl_n.log"
+}
+# bootlog_snapshot <file> <seconds>: replace the file with the current state.
+bootlog_snapshot()
+{
+    {
+        printf 'libreecho-bootlog schema=1 kernel=%s snapshot_s=%s\n' \
+            "$($BB uname -r 2>/dev/null)" "$2"
+        printf '== init\n'
+        $BB cat /tmp/init.log 2>/dev/null
+        printf '== kernel\n'
+        $BB dmesg 2>/dev/null
+    } > "$1.tmp" 2>/dev/null && $BB mv "$1.tmp" "$1" && $BB sync -f "$1"
+}
+bootlog_writer()
+{
+    bl_wait=0
+    while ! bl_found=$(bootlog_find_cache); do
+        [ "$bl_wait" -lt 120 ] || { log bootlog-no-cache-partition; return 1; }
+        $BB sleep 2
+        bl_wait=$((bl_wait + 2))
+    done
+    bl_name=${bl_found% *}
+    bl_devno=${bl_found#* }
+    [ -b "/dev/$bl_name" ] ||
+        $BB mknod "/dev/$bl_name" b "${bl_devno%:*}" "${bl_devno#*:}" 2>/dev/null
+    $BB mkdir -p "$BOOTLOG_MOUNT"
+    if ! $BB mount -t ext4 -o rw,nosuid,nodev,noexec,noatime "/dev/$bl_name" "$BOOTLOG_MOUNT" \
+        2>/tmp/bootlog-mount.log; then
+        log bootlog-mount-failed
+        return 1
+    fi
+    if ! bl_file=$(bootlog_begin "$BOOTLOG_MOUNT/libreecho-bootlog"); then
+        log bootlog-dir-failed
+        $BB umount "$BOOTLOG_MOUNT" 2>/dev/null
+        return 1
+    fi
+    log "bootlog-writing:${bl_file##*/}"
+    # Often while the boot is young, then slower.  Once the watchdog has been
+    # taken over the boot is past the stage this log exists for: one last
+    # snapshot and the partition is released.  A boot that never gets there is
+    # logged until the watchdog deadline resets it.
+    bl_t=$bl_wait
+    while :; do
+        bootlog_snapshot "$bl_file" "$bl_t"
+        if [ -e "$BOOTLOG_STOP" ] || [ "$bl_t" -ge 900 ]; then
+            break
+        fi
+        if [ "$bl_t" -lt 60 ]; then bl_step=3; else bl_step=10; fi
+        $BB sleep "$bl_step"
+        bl_t=$((bl_t + bl_step))
+    done
+    $BB umount "$BOOTLOG_MOUNT" 2>/dev/null
+    log bootlog-closed
+}
+bootlog_finish()
+{
+    : > "$BOOTLOG_STOP"
+}
+bootlog_writer &
+
 # The bootloader starts the RGU watchdog before Linux.  A kernel built with a
 # watchdog boot deadline (watchdog.open_timeout) feeds it only until that
 # deadline; unless userspace has taken the watchdog over by then the board
@@ -1296,6 +1414,11 @@ if [ "${DATA_MOUNTED:-0}" -eq 1 ] || watchdog_slot_confirmed; then
 else
     log watchdog-feeder-withheld
     pmsg_marker watchdog-feeder-withheld
+fi
+# Past the stage the written boot log exists for: let its writer finish.  A boot
+# left to the deadline keeps being logged until the reset.
+if [ "${DATA_MOUNTED:-0}" -eq 1 ]; then
+    bootlog_finish
 fi
 VENDOR_ASSETS_OK=0
 if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&

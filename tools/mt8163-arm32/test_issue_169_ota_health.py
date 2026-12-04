@@ -547,6 +547,7 @@ class BootWatchdogFeederContracts(unittest.TestCase):
             "bh_bootctl() { :; }\n"
             f'bh_value() {{ [ "$1" = slot_a_success ] && echo {shlex.quote(success)} || echo 0; }}\n'
             "start_watchdog_feeder() { echo started; }\n"
+            "bootlog_finish() { echo finish; }\n"
             'log() { echo "log:$*"; }\n'
             'pmsg_marker() { echo "pmsg:$1"; }\n' + gate
         )
@@ -554,7 +555,7 @@ class BootWatchdogFeederContracts(unittest.TestCase):
                               capture_output=True, text=True).stdout
 
     def test_gate_feeds_with_userdata_or_a_confirmed_slot(self) -> None:
-        self.assertEqual(self._gate("1", "a", "0"), "started\n")
+        self.assertEqual(self._gate("1", "a", "0"), "started\nfinish\n")
         self.assertEqual(self._gate("0", "a", "1"), "started\n")
 
     def test_gate_leaves_an_unconfirmed_slot_without_userdata_to_the_deadline(self) -> None:
@@ -613,3 +614,77 @@ class BootWatchdogFeederContracts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WrittenBootLogContracts(unittest.TestCase):
+    """ramoops is lost with power, and leaving an unbootable kernel on the
+    fixed-a boot store takes a power cycle.  Every boot therefore writes its
+    log to the cache partition, where recovery can read it."""
+
+    def setUp(self) -> None:
+        self.init = INIT.read_text()
+        start = self.init.index("BOOTLOG_MOUNT=/bootlog")
+        self.block = self.init[start:self.init.index("bootlog_writer &", start)]
+
+    def _sh(self, body: str, **env: str) -> subprocess.CompletedProcess:
+        script = 'BB=\nlog() { echo "log:$*"; }\n' + self.block + body
+        return subprocess.run(["sh", "-c", script], timeout=20, capture_output=True,
+                              text=True, env={"PATH": os.environ["PATH"], **env})
+
+    def test_writer_starts_in_the_background_before_usb_and_storage(self) -> None:
+        call = self.init.index("\nbootlog_writer &\n")
+        self.assertLess(self.init.index("if ! setup_pstore; then"), call)
+        self.assertLess(call, self.init.index("start_adbd()"))
+        self.assertLess(call, self.init.index("if userdata_mount; then"))
+        self.assertEqual(self.init.count("bootlog_writer"), 2)
+
+    def test_writer_never_formats_or_repairs(self) -> None:
+        for word in ("mkfs", "mke2fs", "e2fsck", "fsck", " dd "):
+            self.assertNotIn(word, self.block)
+
+    def test_cache_is_found_by_name_not_number(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, part, dev in (("mmcblk0p9", "persist", "179:9"),
+                                    ("mmcblk0p12", "cache", "179:12"),
+                                    ("mmcblk0p16", "userdata", "259:0")):
+                d = Path(tmp) / name
+                d.mkdir()
+                (d / "uevent").write_text(f"MAJOR=1\nPARTNAME={part}\n")
+                (d / "dev").write_text(dev + "\n")
+            out = self._sh("bootlog_find_cache\n", BOOTLOG_SYS=tmp)
+            self.assertEqual(out.stdout, "mmcblk0p12 179:12\n")
+            (Path(tmp) / "mmcblk0p12" / "uevent").write_text("PARTNAME=cache2\n")
+            self.assertNotEqual(self._sh("bootlog_find_cache\n", BOOTLOG_SYS=tmp).returncode, 0)
+
+    def test_begin_numbers_boots_and_keeps_the_last_eight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "libreecho-bootlog"
+            d.mkdir()
+            (d / "seq").write_text("20\n")
+            for n in range(5, 21):
+                (d / f"boot-{n}.log").write_text("x")
+            (d / "boot-junk.log").write_text("x")
+            (d / "boot-19.log.tmp").write_text("x")
+            out = self._sh(f"bootlog_begin {shlex.quote(str(d))}\n")
+            self.assertEqual(out.stdout, f"{d}/boot-21.log\n")
+            self.assertEqual((d / "seq").read_text(), "21\n")
+            kept = sorted(int(p.name[5:-4]) for p in d.glob("boot-*.log"))
+            self.assertEqual(kept, list(range(14, 21)))
+            self.assertFalse((d / "boot-19.log.tmp").exists())
+            (d / "seq").write_text("garbage\n")
+            self.assertEqual(self._sh(f"bootlog_begin {shlex.quote(str(d))}\n").stdout,
+                             f"{d}/boot-1.log\n")
+
+    def test_snapshot_replaces_the_file_with_init_and_kernel_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "boot-1.log"
+            body = ("dmesg() { echo kernel-line-$K; }\n"
+                    f"K=1; bootlog_snapshot {shlex.quote(str(f))} 3\n"
+                    f"K=2; bootlog_snapshot {shlex.quote(str(f))} 6\n")
+            self.assertEqual(self._sh(body).returncode, 0)
+            text = f.read_text()
+            self.assertIn("snapshot_s=6", text)
+            self.assertIn("== init\n", text)
+            self.assertIn("== kernel\nkernel-line-2\n", text)
+            self.assertNotIn("kernel-line-1", text)
+            self.assertFalse(f.with_name("boot-1.log.tmp").exists())
