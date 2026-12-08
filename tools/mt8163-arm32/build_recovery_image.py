@@ -42,6 +42,9 @@ MDNS_CONTRACT = _load_mdns_contract_module().load()
 
 
 ANDROID_MAGIC = b"ANDROID!"
+BOOT_IMAGE_ID_PATH = "etc/libreecho/boot-image-id"
+BOOT_IMAGE_ID_FOOTER_SIZE = 512
+BOOT_IMAGE_ID_FOOTER_PREFIX = b"LIBREECHO_BOOT_ID="
 MKIMG_MAGIC = bytes.fromhex("88168858")
 FDT_MAGIC = bytes.fromhex("d00dfeed")
 PAGE_SIZE = 0x800
@@ -2406,6 +2409,19 @@ def add_network_bundle(stage: Path, wpa_supplicant: Path, wpa_metadata_path: Pat
     }
 
 
+def format_boot_image_id_footer(boot_image_id: str) -> bytes:
+    """Last sector of the boot image: names the initramfs the image carries.
+
+    The bootloader never reads past the ramdisk, so the footer is inert at boot.
+    The updater compares it with /etc/libreecho/boot-image-id in the running
+    initramfs to prove the image that booted is the one it verified (#441).
+    """
+    if len(boot_image_id) != 64 or any(c not in "0123456789abcdef" for c in boot_image_id):
+        raise SystemExit("ERROR: boot image id must be 64 lowercase hex digits")
+    footer = BOOT_IMAGE_ID_FOOTER_PREFIX + boot_image_id.encode("ascii") + b"\n"
+    return footer.ljust(BOOT_IMAGE_ID_FOOTER_SIZE, b"\0")
+
+
 def validate_stage(stage: Path) -> None:
     required = (
         "init", "init.rc", "libreecho-init", "bin/busybox",
@@ -2419,6 +2435,7 @@ def validate_stage(stage: Path) -> None:
         "etc/libreecho/image-profile", "etc/libreecho/service-profile",
         "etc/libreecho/feature-policy",
         "etc/libreecho/first-install-confirm",
+        BOOT_IMAGE_ID_PATH,
         "etc/init.d/libreecho-mdnsd.init",
         "usr/local/share/licenses/libreecho-core/THIRD_PARTY_NOTICES.md",
         "usr/local/share/licenses/libreecho-core/COMPONENTS.json",
@@ -2623,7 +2640,8 @@ def system_map_end(path: Path, kernel_addr: int) -> tuple[int, dict[str, str]]:
 
 
 def package_boot(envelope: bytes, zimage: bytes, ramdisk: bytes, raw_dtb: bytes,
-                 ramdisk_addr: int, system_map: Path | None) -> tuple[bytes, dict[str, object]]:
+                 ramdisk_addr: int, system_map: Path | None,
+                 boot_image_id: str) -> tuple[bytes, dict[str, object]]:
     if envelope[:8] != ANDROID_MAGIC or len(envelope) != IMAGE_SIZE:
         raise SystemExit("ERROR: generated envelope is not an exact 16 MiB Android boot envelope")
     fields = list(struct.unpack_from("<10I", envelope, 8))
@@ -2685,9 +2703,14 @@ def package_boot(envelope: bytes, zimage: bytes, ramdisk: bytes, raw_dtb: bytes,
     result += second
     result += b"\0" * (align(len(result)) - len(result))
     result += outer_dt
-    if len(result) > IMAGE_SIZE:
-        raise SystemExit(f"ERROR: image exceeds the 16 MiB boot envelope by {len(result) - IMAGE_SIZE:#x} bytes")
-    result += b"\0" * (IMAGE_SIZE - len(result))
+    footer_offset = IMAGE_SIZE - BOOT_IMAGE_ID_FOOTER_SIZE
+    if len(result) > footer_offset:
+        raise SystemExit(
+            f"ERROR: image exceeds the 16 MiB boot envelope by {len(result) - footer_offset:#x} "
+            "bytes (boot image id footer reserved)"
+        )
+    result += b"\0" * (footer_offset - len(result))
+    result += format_boot_image_id_footer(boot_image_id)
 
     record: dict[str, object] = {
         "android": {
@@ -2700,6 +2723,7 @@ def package_boot(envelope: bytes, zimage: bytes, ramdisk: bytes, raw_dtb: bytes,
             "ramdisk_file_offset": f"0x{ramdisk_file_offset:x}",
             "tags_addr": f"0x{tags_addr:08x}",
             "id": bytes(header[576:608]).hex(),
+            "boot_image_id_footer_offset": f"0x{footer_offset:x}",
             "source_second_addr_preserved": f"0x{fields[5]:08x}",
         },
         "memory": {
@@ -3305,6 +3329,13 @@ def main() -> None:
         add_boot_https_transport(
             stage, boot_https_payload, boot_https_manifest, manifest, args.qemu_arm,
         )
+        # Issue #441: name this exact kernel + DTB + initramfs so the updater can
+        # prove the running image is the one it installed.  The id covers the
+        # initramfs as built without the id file itself.
+        boot_image_id = sha256(zimage + raw_dtb + build_cpio(stage, 0))
+        boot_id_file = stage / BOOT_IMAGE_ID_PATH
+        boot_id_file.write_text(boot_image_id + "\n")
+        boot_id_file.chmod(0o644)
         validate_stage(stage)
         cpio = build_cpio(stage, 0)
     ramdisk = compress_ramdisk(cpio)
@@ -3313,7 +3344,7 @@ def main() -> None:
 
     boot, package_record = package_boot(
         envelope, zimage, ramdisk, raw_dtb, args.ramdisk_address,
-        args.system_map.resolve(),
+        args.system_map.resolve(), boot_image_id,
     )
     ramdisk_output.write_bytes(ramdisk)
     output.write_bytes(boot)
@@ -3326,7 +3357,8 @@ def main() -> None:
         "path": str(ramdisk_output),
     }
     manifest["package"] = package_record
-    manifest["output"] = {"path": str(output), "sha256": sha256(boot), "size": len(boot)}
+    manifest["output"] = {"path": str(output), "sha256": sha256(boot), "size": len(boot),
+                          "boot_image_id": boot_image_id}
     manifest_output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
     print(f"boot_image={output}")
