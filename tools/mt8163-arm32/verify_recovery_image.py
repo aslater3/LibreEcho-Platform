@@ -22,6 +22,9 @@ from libreecho_platform_targets import add_target_arguments, validate_target_arg
 
 
 ANDROID_MAGIC = b"ANDROID!"
+BOOT_IMAGE_ID_PATH = "etc/libreecho/boot-image-id"
+BOOT_IMAGE_ID_FOOTER_SIZE = 512
+BOOT_IMAGE_ID_FOOTER_PREFIX = b"LIBREECHO_BOOT_ID="
 RAMDISK_COMPRESSION = "xz-crc32-lzma2-8m"
 RAMDISK_XZ_MAX_DICT_SIZE = 8 << 20
 XZ_MAGIC = b"\xfd7zXZ\x00"
@@ -263,6 +266,27 @@ CONNECTIVITY_RUNTIME_SYMLINKS = {
 
 def fail(message: str) -> None:
     raise SystemExit("ERROR: " + message)
+
+
+def parse_boot_image_id_footer(footer: bytes) -> str:
+    """Return the boot image id from the image's last sector, or fail."""
+    if len(footer) != BOOT_IMAGE_ID_FOOTER_SIZE:
+        fail("boot image id footer has the wrong size")
+    if not footer.startswith(BOOT_IMAGE_ID_FOOTER_PREFIX):
+        fail("boot image id footer prefix missing")
+    start = len(BOOT_IMAGE_ID_FOOTER_PREFIX)
+    boot_image_id_bytes = footer[start:start + 64]
+    if footer[start + 64:start + 65] != b"\n":
+        fail("boot image id footer is not newline-terminated")
+    if any(footer[start + 65:]):
+        fail("boot image id footer padding is nonzero")
+    try:
+        boot_image_id = boot_image_id_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        fail("boot image id footer is not ASCII")
+    if len(boot_image_id) != 64 or any(c not in "0123456789abcdef" for c in boot_image_id):
+        fail("boot image id footer is not 64 lowercase hex digits")
+    return boot_image_id
 
 
 def validate_mkimg_header(kernel: bytes) -> None:
@@ -1335,7 +1359,8 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        expected_mdns_runtime_manifest_sha256: str | None = None,
                        expected_target: str | None = None,
                        target_descriptor_sha256: str | None = None,
-                       expected_boot_https_payload_sha256: str | None = None) -> bool:
+                       expected_boot_https_payload_sha256: str | None = None,
+                       expected_boot_image_id: str | None = None) -> bool:
     cpio = decompress_ramdisk(ramdisk)
     entries = parse_newc(cpio)
     validate_archive_tree(entries)
@@ -1375,6 +1400,11 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
         entries, "etc/libreecho/first-install-confirm",
         sha256(f"schema=1\nmode=first-install\nboard={target}\n".encode()), 0o644,
     )
+    if expected_boot_image_id is not None:
+        require_member(
+            entries, BOOT_IMAGE_ID_PATH,
+            sha256((expected_boot_image_id + "\n").encode("ascii")), 0o644,
+        )
     ota = manifest.get("ota")
     if not isinstance(ota, dict) or ota.get("format") != "libreecho-ota-v1":
         fail("OTA manifest record is missing or malformed")
@@ -2654,9 +2684,12 @@ def main() -> None:
         fail("ramdisk is not byte-identical inside boot image")
     kernel_padding = boot[PAGE + kernel_size:ramdisk_offset]
     ramdisk_end_file = ramdisk_offset + ramdisk_size
-    trailing = boot[align(ramdisk_end_file):]
+    trailing = boot[align(ramdisk_end_file):IMAGE_SIZE - BOOT_IMAGE_ID_FOOTER_SIZE]
     if any(kernel_padding) or any(boot[ramdisk_end_file:align(ramdisk_end_file)]) or any(trailing):
         fail("section or trailing padding is nonzero")
+    footer_boot_image_id = parse_boot_image_id_footer(boot[IMAGE_SIZE - BOOT_IMAGE_ID_FOOTER_SIZE:])
+    if manifest["output"].get("boot_image_id") != footer_boot_image_id:
+        fail("manifest boot image id differs from the image footer")
     if boot[576:608] != android_id(kernel, ramdisk, b"", b""):
         fail("Android v0 ID mismatch")
 
@@ -2697,6 +2730,7 @@ def main() -> None:
         expected_target=args.target,
         target_descriptor_sha256=args.target_descriptor_sha256,
         expected_boot_https_payload_sha256=args.expected_boot_https_payload_sha256,
+        expected_boot_image_id=footer_boot_image_id,
     )
     expected_connectivity = args.expected_connectivity_bundle != "none"
     if connectivity_enabled != expected_connectivity:
