@@ -316,43 +316,34 @@ class SourceTests(unittest.TestCase):
         self.assertIn("-Wl,--strip-all", source)
         self.assertIn("contains a host/build path", source)
 
-    def test_wakeword_runtime_uses_explicit_re2_archive(self) -> None:
+    def test_wakeword_runtime_pins_executorch_programs_and_release(self) -> None:
         source = (TOOLS_DIR / "wakeword/build_runtime.sh").read_text()
-        self.assertIn(
-            "${LIBREECHO_WAKE_RE2_ARCHIVE:?ERROR:", source
-        )
-        self.assertIn('RE2_ARCHIVE="$RE2_ARCHIVE"', source)
+        self.assertIn("${LIBREECHO_WAKE_PTE_DIR:?ERROR:", source)
+        self.assertIn("ET_VERSION=1.6.0", source)
+        self.assertRegex(source, r"MEL_PTE_SHA=[0-9a-f]{64}\n")
+        self.assertRegex(source, r"EMBEDDING_PTE_SHA=[0-9a-f]{64}\n")
+        self.assertIn("ExecuTorch feature program identity changed", source)
+        # Only digest-pinned, staged source may enter the build: KleidiAI is
+        # fetched at configure time when enabled, so it must stay off.
+        self.assertIn("-DEXECUTORCH_XNNPACK_ENABLE_KLEIDI=OFF", source)
+        # Both feature programs are lowered whole to XNNPACK.
+        self.assertIn("-DEXECUTORCH_BUILD_PORTABLE_OPS=OFF", source)
+        self.assertNotIn("onnxruntime", source.lower())
 
     def test_wakeword_runtime_maps_paths_for_reproducible_archives(self) -> None:
-        # ORT logging macros expand __FILE__ into compiled objects.  Without
-        # canonical path prefixes, every per-run build directory produces
-        # different bytes for identical inputs, and the fail-closed wake-ort
-        # component cache refuses to store over its own key.  Both the build
-        # directory and the source checkout must be rewritten to stable
-        # prefixes on every reduced-ORT build.
+        # ExecuTorch logging macros expand __FILE__ into compiled objects.
+        # Without canonical path prefixes, every per-run build directory
+        # produces different bytes for identical inputs, and the fail-closed
+        # wake-et component cache refuses to store over its own key.
         source = (TOOLS_DIR / "wakeword/build_runtime.sh").read_text()
-        self.assertIn(
-            'ort_repro_flags="-ffile-prefix-map=$ORT_BUILD=ort-build '
-            '-ffile-prefix-map=$ORT_SOURCE=ort-src"',
-            source,
-        )
-        self.assertIn(
-            "-DCMAKE_C_FLAGS=\"-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard "
-            "-ffunction-sections -fdata-sections $ort_repro_flags\"",
-            source,
-        )
-        self.assertIn(
-            "-DCMAKE_CXX_FLAGS=\"-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard "
-            "-ffunction-sections -fdata-sections $ort_repro_flags\"",
-            source,
-        )
-        # The reduced-ORT build must never run without the reproducibility
-        # flags attached to the compile lines.
-        self.assertNotIn(
-            '-DCMAKE_C_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard '
-            '-ffunction-sections -fdata-sections"',
-            source,
-        )
+        for mapping in (
+            "-ffile-prefix-map=$et_source_for_cmake=executorch",
+            "-ffile-prefix-map=$ET_SOURCE=executorch",
+            "-ffile-prefix-map=$ET_BUILD=et-build",
+        ):
+            self.assertIn(mapping, source)
+        self.assertIn('set(CMAKE_C_FLAGS_INIT "$et_flags")', source)
+        self.assertIn('set(CMAKE_CXX_FLAGS_INIT "$et_flags")', source)
 
     def test_wakeword_speex_metadata_uses_canonical_prefix(self) -> None:
         # The cached wake-runtime payload includes the SpeexDSP install prefix,
@@ -380,7 +371,8 @@ class SourceTests(unittest.TestCase):
             "voice_stream.wake.arm.o", "wake_worker.wake.arm.o",
             "wake_led.wake.arm.o", "adapter_client.wake.arm.o",
             "adapter_server.wake.arm.o", "log.wake.arm.o",
-            "wake_engine_onnx.arm.o",
+            "wake_engine_executorch.arm.o", "wake_classifier.arm.o",
+            "wake_features.arm.o",
         ):
             self.assertIn(object_name, source)
         self.assertIn("wakeword_relink_object_count=%s", source)
