@@ -8,7 +8,11 @@
  *   version             ask the running application for its Spinel NCP version
  *   probe               print which firmware answers: openthread, ezsp,
  *                       bootloader or none (UART only)
- *   bridge <port>       relay one TCP client raw to the UART (UART only)
+ *   bridge <port>       relay one TCP client raw to the UART (UART only) and
+ *                       keep a passive Zigbee network map from the NCP's
+ *                       replies (see zigbee_tap.h)
+ *   tap-decode          decode NCP-to-host bytes from stdin and print the map
+ *                       JSON (touches no hardware; for tests)
  *   gbl-check <file>    validate a GBL image; exit 0 valid, 1 invalid with the
  *                       reason on stderr (touches no hardware)
  *
@@ -21,6 +25,10 @@
  * hardware flow control; both the bootloader menu and the OpenThread RCP on
  * this port work with crtscts off.  The UART device can be overridden with
  * LIDAR_EFR32_UART for host tests.
+ *
+ * The bridge writes the Zigbee map to LIDAR_EFR32_MAP, default
+ * /run/libreecho/zigbee-map.json, at most every two seconds while it changes.
+ * An empty LIDAR_EFR32_MAP turns the map off.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -37,7 +45,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "zigbee_tap.h"
 
 #define SWCLK_LINE 1
 #define RESET_LINE 13
@@ -314,13 +325,46 @@ static const char *probe_firmware(void) {
 
 /* ---- bridge ------------------------------------------------------- */
 
+#define MAP_WRITE_SECONDS 2
+
+static struct zigbee_tap tap;
+
+static long monotonic_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)now.tv_sec;
+}
+
+/* Replace the map file atomically.  A failure only costs this update: the
+ * map is a convenience and must never stop the bridge. */
+static void write_map(const char *path) {
+    char temporary[512];
+    FILE *out;
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp", path) >= (int)sizeof(temporary))
+        return;
+    out = fopen(temporary, "we");
+    if (!out)
+        return;
+    zt_write(&tap, out);
+    if (fclose(out) != 0 || rename(temporary, path) != 0)
+        unlink(temporary);
+}
+
 static void bridge(int port) {
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int client = -1;
     int on = 1;
     struct sockaddr_in address;
     unsigned char buffer[1024];
+    const char *map = getenv("LIDAR_EFR32_MAP");
+    long written = 0;
 
+    if (!map)
+        map = "/run/libreecho/zigbee-map.json";
+    zt_init(&tap);
+    tap.now = monotonic_seconds();
+    if (map[0])
+        write_map(map);
     signal(SIGPIPE, SIG_IGN);
     if (listener < 0)
         die("socket");
@@ -339,7 +383,7 @@ static void bridge(int port) {
             {.fd = uart_fd, .events = POLLIN},
             {.fd = client, .events = POLLIN},  /* -1 is ignored by poll */
         };
-        if (poll(fds, 3, -1) < 0) {
+        if (poll(fds, 3, tap.dirty && map[0] ? 1000 : -1) < 0) {
             if (errno == EINTR)
                 continue;
             die("poll");
@@ -357,6 +401,10 @@ static void bridge(int port) {
             ssize_t got = read(uart_fd, buffer, sizeof(buffer));
             if (got < 0 && errno != EINTR && errno != EAGAIN)
                 die("uart read");
+            /* The tap reads a copy after the bytes are in hand; it never
+             * writes, so the relay below is unchanged by it. */
+            if (got > 0 && map[0])
+                zt_feed(&tap, buffer, (size_t)got, monotonic_seconds());
             /* With no client the bytes are dropped. */
             if (got > 0 && client >= 0) {
                 ssize_t sent = 0;
@@ -382,7 +430,26 @@ static void bridge(int port) {
                 client = -1;
             }
         }
+        if (map[0] && tap.dirty) {
+            long now = monotonic_seconds();
+            if (now - written >= MAP_WRITE_SECONDS) {
+                tap.now = now;
+                tap.dirty = 0;
+                written = now;
+                write_map(map);
+            }
+        }
     }
+}
+
+static int tap_decode(void) {
+    unsigned char buffer[1024];
+    size_t got;
+    zt_init(&tap);
+    while ((got = fread(buffer, 1, sizeof(buffer), stdin)) > 0)
+        zt_feed(&tap, buffer, got, 100);
+    zt_write(&tap, stdout);
+    return 0;
 }
 
 /* ---- gbl-check ---------------------------------------------------- */
@@ -480,7 +547,7 @@ static void exchange(const unsigned char *frame, size_t size, int seconds) {
     printf("\n");
 }
 
-#define USAGE "usage: %s run|flash <file.gbl>|version|probe|bridge <port>|gbl-check <file>\n"
+#define USAGE "usage: %s run|flash <file.gbl>|version|probe|bridge <port>|gbl-check <file>|tap-decode\n"
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -489,6 +556,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "gbl-check") == 0 && argc == 3)
         return gbl_check(argv[2]);
+    if (strcmp(argv[1], "tap-decode") == 0 && argc == 2)
+        return tap_decode();
     if (strcmp(argv[1], "bridge") == 0 && argc == 3) {
         char *end = NULL;
         long port = strtol(argv[2], &end, 10);
