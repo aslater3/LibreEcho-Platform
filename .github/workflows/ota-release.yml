@@ -198,6 +198,7 @@ jobs:
             test_ota_v3_transport.py \
             test_ota_log.py \
             test_ota_v3_web_status.py \
+            test_apply_target_web.py \
             ota/test_feature_provenance.py \
             ota/test_service_identity.py \
             ota/test_dev_discovery.py \
