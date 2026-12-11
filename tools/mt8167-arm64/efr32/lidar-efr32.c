@@ -45,6 +45,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -359,6 +360,73 @@ static void write_map(const char *path) {
         unlink(temporary);
 }
 
+/* ---- pairing indicator ------------------------------------------------
+ * While ZHA permits joining the ring glows pink; a device that joins flashes
+ * it fast.  ledd keeps one pattern under another, so the flash (its own
+ * owner, a fixed number of repeats) hands the ring back to the glow when it
+ * finishes, or to whatever was there if joining has closed meanwhile.
+ * Requests are one-shot and nonblocking: a missing or busy ledd costs a
+ * frame of light, never a byte of the relay. */
+#define PAIRING_OWNER "zigbee-pairing"
+#define JOINED_OWNER "zigbee-joined"
+
+static void led_request(const char *socket_path, const char *request) {
+    struct sockaddr_un address;
+    int fd;
+    size_t length = strlen(request);
+
+    if (!socket_path[0] || strlen(socket_path) >= sizeof(address.sun_path))
+        return;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, socket_path);
+    /* A local stream socket connects at once or fails (EAGAIN when ledd's
+     * backlog is full); there is no in-progress state to wait out. */
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+        (void)send(fd, request, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+    close(fd);
+}
+
+static void led_pattern(const char *socket_path, const char *name, const char *owner,
+                        unsigned brightness, unsigned repeats) {
+    char request[256];
+    if (!strcmp(name, "stop"))
+        snprintf(request, sizeof(request),
+                 "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+                 "{\"name\":\"stop\",\"owner\":\"%s\"}}\n", owner);
+    else
+        snprintf(request, sizeof(request),
+                 "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+                 "{\"name\":\"%s\",\"r\":255,\"g\":40,\"b\":150,"
+                 "\"brightness\":%u,\"repeats\":%u,\"owner\":\"%s\"}}\n",
+                 name, brightness, repeats, owner);
+    led_request(socket_path, request);
+}
+
+struct pairing_led {
+    const char *socket;
+    int shown;               /* the glow is on the ring */
+    unsigned long joins;     /* joins already flashed */
+};
+
+static void pairing_led_update(struct pairing_led *led, const struct zigbee_tap *t) {
+    int open = zt_permit_left(t) != 0;
+    if (t->joins != led->joins) {
+        led->joins = t->joins;
+        led_pattern(led->socket, "flash", JOINED_OWNER, 100, 6);
+    }
+    if (open != led->shown) {
+        led->shown = open;
+        if (open)
+            led_pattern(led->socket, "pulse", PAIRING_OWNER, 60, 0);
+        else
+            led_pattern(led->socket, "stop", PAIRING_OWNER, 0, 0);
+    }
+}
+
 static void bridge(int port) {
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int client = -1;
@@ -366,11 +434,16 @@ static void bridge(int port) {
     struct sockaddr_in address;
     unsigned char buffer[1024];
     const char *map = getenv("LIDAR_EFR32_MAP");
+    struct pairing_led led = {.socket = getenv("LIDAR_EFR32_LED_SOCKET")};
     long written = 0;
 
     if (!map)
         map = "/run/libreecho/zigbee-map.json";
+    if (!led.socket)
+        led.socket = "/run/libreecho/led.sock";
     zt_init(&tap);
+    /* A bridge restarted mid-pairing must not leave the glow behind. */
+    led_pattern(led.socket, "stop", PAIRING_OWNER, 0, 0);
     tap.now = monotonic_seconds();
     if (map[0])
         write_map(map);
@@ -392,7 +465,13 @@ static void bridge(int port) {
             {.fd = uart_fd, .events = POLLIN},
             {.fd = client, .events = POLLIN},  /* -1 is ignored by poll */
         };
-        if (poll(fds, 3, tap.dirty && map[0] ? 1000 : -1) < 0) {
+        int timeout = tap.dirty && map[0] ? 1000 : -1;
+        long left;
+        tap.now = monotonic_seconds();
+        left = zt_permit_left(&tap);
+        if (left > 0 && (timeout < 0 || left * 1000 < timeout))
+            timeout = (int)(left * 1000);
+        if (poll(fds, 3, timeout) < 0) {
             if (errno == EINTR)
                 continue;
             die("poll");
@@ -412,7 +491,7 @@ static void bridge(int port) {
                 die("uart read");
             /* The tap reads a copy after the bytes are in hand; it never
              * writes, so the relay below is unchanged by it. */
-            if (got > 0 && map[0])
+            if (got > 0)
                 zt_feed(&tap, buffer, (size_t)got, monotonic_seconds());
             /* With no client the bytes are dropped. */
             if (got > 0 && client >= 0) {
@@ -434,11 +513,14 @@ static void bridge(int port) {
             ssize_t got = recv(client, buffer, sizeof(buffer), 0);
             if (got > 0) {
                 write_all(buffer, (size_t)got);
+                zt_feed_host(&tap, buffer, (size_t)got, monotonic_seconds());
             } else if (got == 0 || (errno != EINTR && errno != EAGAIN)) {
                 close(client);
                 client = -1;
             }
         }
+        tap.now = monotonic_seconds();
+        pairing_led_update(&led, &tap);
         if (map[0] && tap.dirty) {
             long now = monotonic_seconds();
             if (now - written >= MAP_WRITE_SECONDS) {

@@ -62,11 +62,15 @@ struct zt_link {         /* a neighbour-table entry: `from` hears `to` */
     long seen;
 };
 
-struct zigbee_tap {
-    /* ASH receive state */
+struct zt_ash {           /* ASH receive state for one direction */
     unsigned char frame[ZT_FRAME_MAX];
     size_t length;
     int escape, broken;
+};
+
+struct zigbee_tap {
+    struct zt_ash ncp;       /* NCP to host */
+    struct zt_ash host;      /* host to NCP */
     /* EZSP */
     int protocol;        /* negotiated EZSP version, 0 until seen */
     unsigned stack;      /* EmberZNet version as 0xMmPp nibbles */
@@ -75,6 +79,14 @@ struct zigbee_tap {
     long now;
     int dirty;
     unsigned long frames, ignored;
+    /* Permit joining.  The window opens when the NCP accepts the host's
+     * permitJoining, or when the host sends a ZDO Mgmt_Permit_Joining_req
+     * (ZHA's "add via this device" opens a router only that way).  Zigbee
+     * closes it by itself when the duration runs out, so the tap times it. */
+    long permit_until;       /* tap clock; 0 closed, -1 open until closed */
+    int permit_seq;          /* EZSP sequence of a pending permitJoining, -1 none */
+    unsigned permit_duration;
+    unsigned long joins;     /* devices that joined (not rejoined) */
 };
 
 static void zt_init(struct zigbee_tap *t) {
@@ -84,6 +96,23 @@ static void zt_init(struct zigbee_tap *t) {
     t->node[0].type = ZT_COORDINATOR;
     t->node[0].lqi = -1;
     t->node[0].relays = -1;
+    t->permit_seq = -1;
+}
+
+/* Seconds of permit joining left: 0 closed, -1 open until closed. */
+static long zt_permit_left(const struct zigbee_tap *t) {
+    if (t->permit_until < 0)
+        return -1;
+    return t->permit_until > t->now ? t->permit_until - t->now : 0;
+}
+
+static void zt_permit(struct zigbee_tap *t, unsigned duration, int extend) {
+    long until = duration == 0 ? 0 : duration == 255 ? -1 : t->now + (long)duration;
+    if (extend && until > 0 && (t->permit_until < 0 || t->permit_until > until))
+        return;                                      /* never shorten an open window */
+    if (t->permit_until != until)
+        t->dirty = 1;
+    t->permit_until = until;
 }
 
 static uint16_t zt_crc(const unsigned char *data, size_t size) {
@@ -351,6 +380,12 @@ static void zt_trust_center_join(struct zigbee_tap *t, const unsigned char *p, s
         d->seen = t->now;
         return;
     }
+    /* A new device: an unsecured join (standard or high security) the trust
+     * centre did not deny.  Rejoins of known devices are not joins. */
+    if ((p[10] == 1 || p[10] == 5) && p[11] != 2) {
+        t->joins++;
+        d->left = 0;
+    }
     zt_seen(t, d);
 }
 
@@ -370,6 +405,64 @@ static void zt_child_join(struct zigbee_tap *t, const unsigned char *p, size_t n
     }
 }
 
+/* The EZSP frame id and where the parameters start; 0 if too short. */
+static int zt_header(const struct zigbee_tap *t, const unsigned char *p, size_t n,
+                     unsigned *id, size_t *at) {
+    if (n < 3)
+        return 0;
+    if (p[2] == 0xff) {                              /* EZSP 5-7: seq, fc, 0xff, 0x00, id */
+        if (n < 5)
+            return 0;
+        *id = p[4];
+        *at = 5;
+    } else if (t->protocol >= 8 || (t->protocol == 0 && p[2] == 0x01)) {
+        if (n < 5)                                   /* EZSP 8+: seq, fc (2), id (2) */
+            return 0;
+        *id = zt_le16(p + 3);
+        *at = 5;
+    } else {                                         /* EZSP 4: seq, fc, id */
+        *id = p[2];
+        *at = 3;
+    }
+    return 1;
+}
+
+/* An outgoing ZDO Mgmt_Permit_Joining_req: seq, duration, TC significance. */
+static void zt_send_zdo(struct zigbee_tap *t, const unsigned char *aps,
+                        const unsigned char *message, size_t n) {
+    if (zt_le16(aps) == 0x0000 && zt_le16(aps + 2) == 0x0036 && n >= 2)
+        zt_permit(t, message[1], 1);
+}
+
+/* One de-randomised EZSP frame from the host. */
+static void zt_host_ezsp(struct zigbee_tap *t, const unsigned char *p, size_t n) {
+    unsigned id;
+    size_t at;
+    unsigned char seq;
+    if (!zt_header(t, p, n, &id, &at) || (p[1] & 0x80) || (p[2] == 0x00 && t->protocol == 0))
+        return;                                      /* a reply, or the version handshake */
+    seq = p[0];
+    p += at;
+    n -= at;
+    switch (id) {
+    case 0x22:                                       /* permitJoining(duration) */
+        if (n >= 1) {
+            t->permit_seq = seq;
+            t->permit_duration = p[0];
+        }
+        break;
+    case 0x34:          /* sendUnicast: type, destination, apsFrame, tag, length, message */
+        if (n >= 16 && n >= 16 + (size_t)p[15])
+            zt_send_zdo(t, p + 3, p + 16, p[15]);
+        break;
+    case 0x36:          /* sendBroadcast: destination, apsFrame, radius, tag, length, message */
+        if (n >= 16 && n >= 16 + (size_t)p[15])
+            zt_send_zdo(t, p + 2, p + 16, p[15]);
+        break;
+    default: break;
+    }
+}
+
 /* One de-randomised EZSP frame from the NCP. */
 static void zt_ezsp(struct zigbee_tap *t, const unsigned char *p, size_t n) {
     unsigned id;
@@ -382,22 +475,16 @@ static void zt_ezsp(struct zigbee_tap *t, const unsigned char *p, size_t n) {
         t->dirty = 1;
         return;
     }
-    if (p[2] == 0xff) {                              /* EZSP 5-7: seq, fc, 0xff, 0x00, id */
-        if (n < 5)
-            return;
-        id = p[4];
-        at = 5;
-    } else if (t->protocol >= 8 || (t->protocol == 0 && p[2] == 0x01)) {
-        if (n < 5)                                   /* EZSP 8+: seq, fc (2), id (2) */
-            return;
-        id = zt_le16(p + 3);
-        at = 5;
-    } else {                                         /* EZSP 4: seq, fc, id */
-        id = p[2];
-        at = 3;
-    }
+    if (!zt_header(t, p, n, &id, &at))
+        return;
     if (!(p[1] & 0x80))
         return;                                      /* not from the NCP */
+    if (id == 0x22 && n > at) {                      /* permitJoining reply: status */
+        if (t->permit_seq == p[0] && p[at] == 0x00)
+            zt_permit(t, t->permit_duration, 0);
+        t->permit_seq = -1;
+        return;
+    }
     p += at;
     n -= at;
     switch (id) {
@@ -416,54 +503,75 @@ static void zt_ezsp(struct zigbee_tap *t, const unsigned char *p, size_t n) {
     }
 }
 
-static void zt_frame(struct zigbee_tap *t) {
-    unsigned char *f = t->frame;
-    size_t n = t->length;
-    if (n < 4 || zt_crc(f, n - 2) != (uint16_t)((f[n - 2] << 8) | f[n - 1])) {
-        t->ignored++;
+static void zt_frame(struct zigbee_tap *t, struct zt_ash *a, int from_ncp) {
+    unsigned char *f = a->frame;
+    size_t n = a->length;
+    if (n < 2 || (n < 4 && f[0] != 0xc1) ||
+        zt_crc(f, n - 2) != (uint16_t)((f[n - 2] << 8) | f[n - 1])) {
+        if (from_ncp)
+            t->ignored++;
+        return;
+    }
+    if (f[0] == 0xc1 && from_ncp) {                  /* RSTACK: the NCP restarted */
+        zt_permit(t, 0, 0);
+        t->permit_seq = -1;
         return;
     }
     if (f[0] & 0x80)
-        return;                                      /* ACK, NAK, RST, RSTACK, ERROR */
-    t->frames++;
+        return;                                      /* ACK, NAK, RST, ERROR */
+    if (from_ncp)
+        t->frames++;
     unsigned char random = 0x42;
     for (size_t i = 1; i < n - 2; i++) {
         f[i] ^= random;
         random = (random & 1) ? (unsigned char)((random >> 1) ^ 0xb8) : (unsigned char)(random >> 1);
     }
-    zt_ezsp(t, f + 1, n - 3);
+    if (from_ncp)
+        zt_ezsp(t, f + 1, n - 3);
+    else
+        zt_host_ezsp(t, f + 1, n - 3);
 }
 
-/* Feed bytes the NCP sent to the host. */
-static void zt_feed(struct zigbee_tap *t, const unsigned char *data, size_t size, long now) {
+static void zt_ash_feed(struct zigbee_tap *t, struct zt_ash *a, int from_ncp,
+                        const unsigned char *data, size_t size, long now) {
     t->now = now;
     for (size_t i = 0; i < size; i++) {
         unsigned char c = data[i];
         if (c == 0x7e) {                             /* flag: end of frame */
-            if (!t->broken && t->length)
-                zt_frame(t);
-            t->length = 0;
-            t->escape = t->broken = 0;
+            if (!a->broken && a->length)
+                zt_frame(t, a, from_ncp);
+            a->length = 0;
+            a->escape = a->broken = 0;
         } else if (c == 0x1a) {                      /* cancel */
-            t->length = 0;
-            t->escape = t->broken = 0;
+            a->length = 0;
+            a->escape = a->broken = 0;
         } else if (c == 0x18) {                      /* substitute: frame is bad */
-            t->broken = 1;
+            a->broken = 1;
         } else if (c == 0x11 || c == 0x13) {         /* XON/XOFF */
             continue;
         } else if (c == 0x7d) {
-            t->escape = 1;
+            a->escape = 1;
         } else {
-            if (t->escape) {
+            if (a->escape) {
                 c ^= 0x20;
-                t->escape = 0;
+                a->escape = 0;
             }
-            if (t->length < ZT_FRAME_MAX)
-                t->frame[t->length++] = c;
+            if (a->length < ZT_FRAME_MAX)
+                a->frame[a->length++] = c;
             else
-                t->broken = 1;
+                a->broken = 1;
         }
     }
+}
+
+/* Feed bytes the NCP sent to the host. */
+static void zt_feed(struct zigbee_tap *t, const unsigned char *data, size_t size, long now) {
+    zt_ash_feed(t, &t->ncp, 1, data, size, now);
+}
+
+/* Feed bytes the host sent to the NCP. */
+static void zt_feed_host(struct zigbee_tap *t, const unsigned char *data, size_t size, long now) {
+    zt_ash_feed(t, &t->host, 0, data, size, now);
 }
 
 /* ---- JSON ---------------------------------------------------------- */
@@ -483,7 +591,8 @@ static void zt_write(const struct zigbee_tap *t, FILE *out) {
     if (t->stack)
         fprintf(out, "\"stack\":\"%u.%u.%u.%u\",", (t->stack >> 12) & 15, (t->stack >> 8) & 15,
                 (t->stack >> 4) & 15, t->stack & 15);
-    fprintf(out, "\"frames\":%lu,\"nodes\":[", t->frames);
+    fprintf(out, "\"frames\":%lu,\"permit_join\":%ld,\"joins\":%lu,\"nodes\":[",
+            t->frames, zt_permit_left(t), t->joins);
     for (int i = 0; i < ZT_MAX_NODES; i++) {
         const struct zt_node *d = &t->node[i];
         if (!d->used)

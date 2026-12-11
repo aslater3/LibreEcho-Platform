@@ -94,6 +94,32 @@ def lqi_entry(eui: bytes, nwk: int, kind: int, relation: int, lqi: int) -> bytes
     return bytes(8) + eui + struct.pack("<HBBBB", nwk, kind | (1 << 2) | (relation << 4), 0, 1, lqi)
 
 
+def request(frame_id: int, params: bytes, seq: int, protocol: int = 7) -> bytes:
+    """A host-to-NCP EZSP command, ASH-encoded."""
+    if protocol >= 8:
+        return ash(bytes([seq, 0x00, 0x01]) + struct.pack("<H", frame_id) + params)
+    return ash(bytes([seq, 0x00, 0xFF, 0x00, frame_id]) + params)
+
+
+def permit_joining(seconds: int, seq: int = 9) -> tuple[bytes, bytes]:
+    """bellows' permitJoining command and the NCP's EMBER_SUCCESS reply."""
+    return (request(0x22, bytes([seconds]), seq),
+            ash(response(0x22, b"\x00", seq=seq)))
+
+
+def zdo_permit(seconds: int, seq: int = 10) -> bytes:
+    """zigpy's Mgmt_Permit_Joining_req broadcast to all routers (0xfffc)."""
+    aps_frame = struct.pack("<HHBBHHB", 0x0000, 0x0036, 0, 0, 0, 0, 1)
+    message = bytes([1, seconds, 1])
+    return request(0x36, struct.pack("<H", 0xFFFC) + aps_frame + bytes([30, 0, len(message)])
+                   + message, seq)
+
+
+def trust_center_join(nwk: int, eui: bytes, status: int, decision: int = 1) -> bytes:
+    return ash(response(0x24, struct.pack("<H", nwk) + eui + bytes([status, decision])
+                        + struct.pack("<H", 0)))
+
+
 @unittest.skipUnless(shutil.which("gcc"), "needs a host C compiler")
 class ZigbeeTapTests(unittest.TestCase):
     @classmethod
@@ -304,6 +330,157 @@ class ZigbeeTapTests(unittest.TestCase):
         time.sleep(2.5)
         self.assertIsNone(proc.poll())
         self.assertEqual(set(Path(self.tmp.name).iterdir()), before)
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs a host C compiler")
+class PairingLedTests(unittest.TestCase):
+    """Drive the real bridge: ZHA on TCP, the NCP on a pty, ledd on a socket."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.binary = Path(cls.tmp.name) / "lidar-efr32"
+        subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-o",
+                        str(cls.binary), str(SOURCE)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        work = Path(self.tmp.name) / self.id().rsplit(".", 1)[-1]
+        work.mkdir()
+        self.ledd = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ledd.bind(str(work / "led.sock"))
+        self.ledd.listen(16)
+        self.ncp, slave = os.openpty()
+        tty = os.ttyname(slave)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        env = dict(os.environ, LIDAR_EFR32_UART=tty, LIDAR_EFR32_MAP=str(work / "map.json"),
+                   LIDAR_EFR32_LED_SOCKET=str(work / "led.sock"))
+        self.proc = subprocess.Popen([str(self.binary), "bridge", str(port)], env=env,
+                                     stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, slave)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                self.zha = socket.create_connection(("127.0.0.1", port), timeout=1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    self.fail("bridge did not listen")
+                time.sleep(0.05)
+        self.assertEqual(self.patterns(1), [("stop", "zigbee-pairing")])
+        self.ncp_send(version())
+
+    def stop(self, slave):
+        self.proc.kill()
+        self.proc.wait()
+        self.proc.stderr.close()
+        self.zha.close()
+        self.ledd.close()
+        os.close(self.ncp)
+        os.close(slave)
+
+    def ncp_send(self, data: bytes):
+        os.write(self.ncp, data)
+
+    def host_send(self, data: bytes):
+        self.zha.sendall(data)
+        got, deadline = b"", time.monotonic() + 5
+        while len(got) < len(data) and time.monotonic() < deadline:
+            if select.select([self.ncp], [], [], 0.2)[0]:
+                got += os.read(self.ncp, 4096)
+        self.assertEqual(got, data, "the host bytes must reach the NCP unchanged")
+
+    def patterns(self, count: int, wait: float = 5.0) -> list:
+        seen, deadline = [], time.monotonic() + wait
+        while len(seen) < count:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.ledd], [], [], left)[0]:
+                break
+            conn, _ = self.ledd.accept()
+            with conn:
+                conn.settimeout(2)
+                line = conn.makefile().readline()
+            args = json.loads(line)["args"]
+            seen.append((args["name"], args["owner"]) if args["name"] == "stop" else
+                        (args["name"], args["owner"], args["r"], args["g"], args["b"],
+                         args["repeats"]))
+        return seen
+
+    def assertNoPattern(self, wait: float = 0.5):
+        self.assertEqual(self.patterns(1, wait), [])
+
+    def open_joining(self, seconds: int):
+        command, reply = permit_joining(seconds)
+        self.host_send(command)
+        self.assertNoPattern(0.3)                  # not until the NCP accepts it
+        self.ncp_send(reply)
+        self.assertEqual(self.patterns(1),
+                         [("pulse", "zigbee-pairing", 255, 40, 150, 0)])
+
+    def test_permit_joining_glows_and_closing_stops_it(self):
+        self.open_joining(254)
+        command, reply = permit_joining(0, seq=11)
+        self.host_send(command)
+        self.ncp_send(reply)
+        self.assertEqual(self.patterns(1), [("stop", "zigbee-pairing")])
+
+    def test_window_runs_out_on_its_own(self):
+        self.open_joining(2)
+        started = time.monotonic()
+        self.assertEqual(self.patterns(1, wait=5), [("stop", "zigbee-pairing")])
+        self.assertGreater(time.monotonic() - started, 0.9)
+
+    def test_refused_permit_joining_does_not_glow(self):
+        self.host_send(request(0x22, b"\xfe", 9))
+        self.ncp_send(ash(response(0x22, b"\x70", seq=9)))  # EMBER_INVALID_CALL
+        self.assertNoPattern()
+
+    def test_zdo_permit_from_zha_glows(self):
+        self.host_send(zdo_permit(60))
+        self.assertEqual(self.patterns(1),
+                         [("pulse", "zigbee-pairing", 255, 40, 150, 0)])
+
+    def test_new_device_flashes_and_the_glow_resumes(self):
+        self.open_joining(254)
+        self.ncp_send(trust_center_join(0x1234, SENSOR, status=1))
+        self.assertEqual(self.patterns(1),
+                         [("flash", "zigbee-joined", 255, 40, 150, 6)])
+        # The glow is not re-sent: ledd restores it under the flash itself.
+        self.assertNoPattern()
+        # A rejoin or a leave of a known device is not a new device.
+        self.ncp_send(trust_center_join(0x1234, SENSOR, status=3, decision=3))
+        self.ncp_send(trust_center_join(0x1234, SENSOR, status=2, decision=3))
+        self.ncp_send(trust_center_join(0x2222, LAMP, status=1, decision=2))  # denied
+        self.assertNoPattern()
+        self.ncp_send(trust_center_join(0x5678, LAMP, status=5))
+        self.assertEqual(self.patterns(1),
+                         [("flash", "zigbee-joined", 255, 40, 150, 6)])
+
+    def test_ncp_reset_closes_the_window(self):
+        self.open_joining(254)
+        self.ncp_send(stuff(bytes([0xC1, 0x02, 0x02]) +
+                            crc16(bytes([0xC1, 0x02, 0x02])).to_bytes(2, "big")) + b"\x7e")
+        self.assertEqual(self.patterns(1), [("stop", "zigbee-pairing")])
+
+    def test_relay_survives_without_ledd(self):
+        self.ledd.close()
+        self.open_joining_without_ledd()
+
+    def open_joining_without_ledd(self):
+        command, reply = permit_joining(254)
+        self.host_send(command)
+        self.ncp_send(reply)
+        got, deadline = b"", time.monotonic() + 5
+        while not got.endswith(reply) and time.monotonic() < deadline:
+            if select.select([self.zha], [], [], 0.2)[0]:
+                got += self.zha.recv(4096)
+        self.assertTrue(got.endswith(reply), got.hex())
+        self.assertIsNone(self.proc.poll())
 
 
 if __name__ == "__main__":
