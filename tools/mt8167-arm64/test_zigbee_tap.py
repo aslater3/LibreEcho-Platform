@@ -14,6 +14,7 @@ import os
 import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -129,6 +130,15 @@ class ZigbeeTapTests(unittest.TestCase):
         self.assertEqual(doc["stack"], "6.5.3.0")
         self.assertEqual(self.node(doc, "0x0000")["ieee"], ieee_text(COORD))
 
+    def test_own_frames_do_not_give_the_coordinator_a_link_quality(self):
+        # Seen on a real Lidar: the NCP passes the host frames from 0x0000
+        # with LQI 255 / RSSI 0.
+        doc = self.decode(version() + incoming(0x0000, 0x0000, 0x8031, b"\x01\x00", lqi=255, rssi=0))
+        coordinator = self.node(doc, "0x0000")
+        self.assertEqual(coordinator["type"], "coordinator")
+        self.assertNotIn("lqi", coordinator)
+        self.assertNotIn("rssi", coordinator)
+
     def test_device_announce_and_last_hop(self):
         annce = bytes([5]) + struct.pack("<H", 0x9772) + LAMP + bytes([0x8E])
         doc = self.decode(version() + incoming(0x9772, 0x0000, 0x0013, annce, lqi=255, rssi=-33))
@@ -239,7 +249,9 @@ class ZigbeeTapTests(unittest.TestCase):
             port = sock.getsockname()[1]
         mapfile = Path(self.tmp.name) / "zigbee-map.json"
         env = dict(os.environ, LIDAR_EFR32_UART=os.ttyname(slave), LIDAR_EFR32_MAP=str(mapfile))
-        proc = subprocess.Popen([str(self.binary), "bridge", str(port)], env=env)
+        # An adb shell starts the bridge with umask 0; the map must still be 0644.
+        proc = subprocess.Popen([str(self.binary), "bridge", str(port)], env=env,
+                                preexec_fn=lambda: os.umask(0))
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         for _ in range(100):
@@ -270,6 +282,7 @@ class ZigbeeTapTests(unittest.TestCase):
                     break
             time.sleep(0.2)
         self.assertEqual(self.node(doc, "0x9772")["ieee"], ieee_text(LAMP))
+        self.assertEqual(stat.S_IMODE(mapfile.stat().st_mode), 0o644)
         self.assertFalse(Path(str(mapfile) + ".tmp").exists())
         self.assertIsNone(proc.poll())
 

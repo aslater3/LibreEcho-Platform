@@ -33,6 +33,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <linux/gpio.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -340,11 +341,19 @@ static long monotonic_seconds(void) {
 static void write_map(const char *path) {
     char temporary[512];
     FILE *out;
+    int fd;
     if (snprintf(temporary, sizeof(temporary), "%s.tmp", path) >= (int)sizeof(temporary))
         return;
-    out = fopen(temporary, "we");
-    if (!out)
+    /* 0644 whatever the umask: the web server reads it, nothing else may
+     * write it (a bridge started from an adb shell inherits umask 0). */
+    fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
         return;
+    if (fchmod(fd, 0644) != 0 || !(out = fdopen(fd, "w"))) {
+        close(fd);
+        unlink(temporary);
+        return;
+    }
     zt_write(&tap, out);
     if (fclose(out) != 0 || rename(temporary, path) != 0)
         unlink(temporary);

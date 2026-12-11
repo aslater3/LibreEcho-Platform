@@ -309,8 +309,13 @@ static void zt_incoming(struct zigbee_tap *t, const unsigned char *p, size_t n) 
     if (ieee && memcmp(ieee, unknown, 8) == 0)
         ieee = NULL;
     struct zt_node *d = zt_node(t, sender, ieee);
-    d->lqi = lqi;
-    d->rssi = rssi;
+    /* The NCP also hands the host frames it sent itself (ZDO requests to
+     * its own address, broadcasts); those report LQI 255 / RSSI 0, which
+     * is not a link. */
+    if (sender != 0x0000) {
+        d->lqi = lqi;
+        d->rssi = rssi;
+    }
     zt_seen(t, d);
     if (profile == 0x0000)
         zt_zdo(t, sender, cluster, p + i, length);
