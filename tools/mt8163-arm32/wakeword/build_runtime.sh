@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
 # Build the small ARM32 openWakeWord runtime from pinned source identities.
+#
+# libreecho-waked runs openWakeWord on ExecuTorch with the XNNPACK delegate
+# (LibreEcho-UI src/adapter/wake_engine_executorch.cpp).  The two feature
+# programs (melspectrogram.pte, embedding.pte) are exported deterministically
+# by LibreEcho tools/wakeword/export_executorch.py, pinned here by SHA-256, and
+# linked into the daemon.  Both are lowered whole to XNNPACK, so the runtime is
+# built without portable operator kernels and needs no torch at build time.
 set -euo pipefail
 
-UI_SOURCE="${1:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-ORT_SOURCE="${2:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-ORT_BUILD="${3:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-SPEEX_ARCHIVE="${4:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-SPEEX_PREFIX="${5:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-OUTPUT="${6:?usage: build_runtime.sh <ui-source> <ort-source> <ort-build> <speex-archive> <speex-prefix> <output>}"
-SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-OPS_CONFIG="$SCRIPT_DIR/required_operators.config"
-FLATBUFFERS_PYTHON="${LIBREECHO_WAKE_FLATBUFFERS_PYTHON:?ERROR: set LIBREECHO_WAKE_FLATBUFFERS_PYTHON to the pinned FlatBuffers Python source}"
-RE2_ARCHIVE="${LIBREECHO_WAKE_RE2_ARCHIVE:?ERROR: set LIBREECHO_WAKE_RE2_ARCHIVE to the pinned ARM32 RE2 archive}"
+USAGE="usage: build_runtime.sh <ui-source> <executorch-source> <executorch-build> <speex-archive> <speex-prefix> <output>"
+UI_SOURCE="${1:?$USAGE}"
+ET_SOURCE="${2:?$USAGE}"
+ET_BUILD="${3:?$USAGE}"
+SPEEX_ARCHIVE="${4:?$USAGE}"
+SPEEX_PREFIX="${5:?$USAGE}"
+OUTPUT="${6:?$USAGE}"
+PTE_DIR="${LIBREECHO_WAKE_PTE_DIR:?ERROR: set LIBREECHO_WAKE_PTE_DIR to the pinned ExecuTorch feature programs}"
 RELINK_OUTPUT="${LIBREECHO_WAKE_RELINK_OUTPUT:?ERROR: set LIBREECHO_WAKE_RELINK_OUTPUT to an immutable run-local directory}"
 CROSS="${LIBREECHO_WAKE_CROSS:-/usr/bin/arm-linux-gnueabihf-}"
 JOBS="${JOBS:-$(nproc)}"
-ORT_COMMIT=8f0278c77bf44b0cc83c098c6c722b92a36ac4b5
+ET_VERSION=1.6.0
 SPEEX_SHA=d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
+MEL_PTE_SHA=683fa959c393faa063c59f3f28fc28603b4876590b1da6dc457144a2233e1ad2
+EMBEDDING_PTE_SHA=1cac3347c9a88e9f5720a97a97a3808a6d8bde1da9bc1b2ff28b6999645725b2
 
 for tool in cmake make python3 autoconf automake libtoolize flock; do
   command -v "$tool" >/dev/null || {
@@ -30,31 +37,40 @@ for compiler in gcc g++ ar ranlib strip; do
     exit 1
   }
 done
-[[ -d "$UI_SOURCE" && -d "$ORT_SOURCE/.git" ]] || {
-  echo "ERROR: reviewed UI and ONNX Runtime source checkouts are required" >&2
+[[ -d "$UI_SOURCE" && -d "$ET_SOURCE" && ! -L "$ET_SOURCE" ]] || {
+  echo "ERROR: reviewed UI and ExecuTorch source trees are required" >&2
   exit 1
 }
-[[ "$(git -C "$ORT_SOURCE" rev-parse HEAD)" == "$ORT_COMMIT" ]] || {
-  echo "ERROR: ONNX Runtime source is not pinned v1.27.0 ($ORT_COMMIT)" >&2
+# The ExecuTorch tree is staged from digest-verified archives (the commit and
+# every linked submodule are pinned in the product's public inputs), so it has
+# no .git.  Check the release and that each linked submodule was staged.
+[[ "$(cat "$ET_SOURCE/version.txt" 2>/dev/null)" == "$ET_VERSION" ]] || {
+  echo "ERROR: ExecuTorch source is not the pinned v$ET_VERSION" >&2
   exit 1
 }
+for submodule in \
+    backends/xnnpack/third-party/XNNPACK backends/xnnpack/third-party/FP16 \
+    backends/xnnpack/third-party/FXdiv backends/xnnpack/third-party/cpuinfo \
+    backends/xnnpack/third-party/pthreadpool third-party/flatbuffers \
+    third-party/flatcc third-party/json third-party/gflags; do
+  [[ -f "$ET_SOURCE/$submodule/CMakeLists.txt" ]] || {
+    echo "ERROR: ExecuTorch submodule is not staged: $submodule" >&2
+    exit 1
+  }
+done
 [[ -f "$SPEEX_ARCHIVE" && ! -L "$SPEEX_ARCHIVE" &&
    "$(sha256sum "$SPEEX_ARCHIVE" | awk '{print $1}')" == "$SPEEX_SHA" ]] || {
   echo "ERROR: SpeexDSP source identity changed" >&2
   exit 1
 }
-[[ -f "$OPS_CONFIG" ]] || {
-  echo "ERROR: reduced operator configuration is missing" >&2
-  exit 1
-}
-[[ -f "$FLATBUFFERS_PYTHON/flatbuffers/__init__.py" ]] || {
-  echo "ERROR: pinned FlatBuffers Python source is unavailable: $FLATBUFFERS_PYTHON" >&2
-  exit 1
-}
-[[ -f "$RE2_ARCHIVE" && ! -L "$RE2_ARCHIVE" ]] || {
-  echo "ERROR: pinned ARM32 RE2 archive is unavailable: $RE2_ARCHIVE" >&2
-  exit 1
-}
+for program in "melspectrogram.pte:$MEL_PTE_SHA" "embedding.pte:$EMBEDDING_PTE_SHA"; do
+  path="$PTE_DIR/${program%%:*}"
+  [[ -f "$path" && ! -L "$path" &&
+     "$(sha256sum "$path" | awk '{print $1}')" == "${program#*:}" ]] || {
+    echo "ERROR: ExecuTorch feature program identity changed: $path" >&2
+    exit 1
+  }
+done
 [[ ! -e "$OUTPUT" ]] || {
   echo "ERROR: refusing to overwrite wakeword runtime: $OUTPUT" >&2
   exit 1
@@ -97,121 +113,103 @@ if [[ ! -f "$SPEEX_PREFIX/lib/libspeexdsp.a" ]]; then
     "$SPEEX_PREFIX/lib/libspeexdsp.la"
 fi
 
-required_ort_archives=(
-  libonnxruntime_session.a libonnxruntime_optimizer.a
-  libonnxruntime_providers.a libonnxruntime_graph.a
-  libonnxruntime_framework.a libonnxruntime_common.a
-  libonnxruntime_mlas.a libonnxruntime_util.a
-  libonnxruntime_flatbuffers.a libonnxruntime_lora.a
+# The static ExecuTorch install the UI Makefile links (WAKE_ET_PREFIX).
+required_et_archives=(
+  libxnnpack_backend.a libextension_module_static.a
+  libextension_data_loader.a libextension_flat_tensor.a
+  libextension_named_data_map.a libextension_tensor.a libexecutorch.a
+  libexecutorch_core.a libextension_threadpool.a libXNNPACK.a
+  libxnnpack-microkernels-prod.a libpthreadpool.a libcpuinfo.a libflatccrt.a
 )
-mkdir -p "$(dirname -- "$ORT_BUILD")"
-ort_lock_path="${ORT_BUILD}.lock"
-exec {ort_lock_fd}>"$ort_lock_path"
-flock -x "$ort_lock_fd"
-mkdir -p "$ORT_BUILD"
-# ONNX Runtime filters paths matching */ml/* when excluding its own ML
-# provider sources.  Keep the checkout's logical CMake path outside that
-# pattern; the real source path may legitimately contain an `ml` directory.
-ort_source_for_cmake="$ORT_BUILD/.onnxruntime-source"
-if [[ -e "$ort_source_for_cmake" || -L "$ort_source_for_cmake" ]]; then
-  [[ -L "$ort_source_for_cmake" ]] || {
-    echo "ERROR: refusing to replace non-symlink $ort_source_for_cmake" >&2
-    exit 1
-  }
-  [[ "$(readlink -f "$ort_source_for_cmake")" == "$(readlink -f "$ORT_SOURCE")" ]] || {
-    echo "ERROR: ONNX Runtime source symlink points at an unexpected checkout" >&2
-    exit 1
-  }
-else
-  ln -s -- "$ORT_SOURCE" "$ort_source_for_cmake"
-fi
-if [[ -x /usr/bin/python3 ]]; then
-  ort_python=/usr/bin/python3
-else
-  ort_python="$(command -v python3)"
-fi
-[[ -n "$ort_python" && -x "$ort_python" ]] || {
-  echo "ERROR: no usable host python3 interpreter" >&2
-  exit 1
-}
-ort_ready=1
-for archive in "${required_ort_archives[@]}"; do
-  [[ -f "$ORT_BUILD/$archive" ]] || ort_ready=0
+ET_PREFIX="$ET_BUILD/install"
+mkdir -p "$(dirname -- "$ET_BUILD")"
+et_lock_path="${ET_BUILD}.lock"
+exec {et_lock_fd}>"$et_lock_path"
+flock -x "$et_lock_fd"
+et_ready=1
+for archive in "${required_et_archives[@]}"; do
+  [[ -f "$ET_PREFIX/lib/$archive" ]] || et_ready=0
 done
-provider_archive="$ORT_BUILD/libonnxruntime_providers.a"
-if [[ "$ort_ready" == 1 ]]; then
-  provider_symbols="$ORT_BUILD/provider-symbols.txt"
-  "${CROSS}nm" -C "$provider_archive" > "$provider_symbols"
-  grep -Fq 'CPUExecutionProvider::CPUExecutionProvider' "$provider_symbols" || ort_ready=0
-  grep -Fq 'OrtApis::CreateCpuMemoryInfo' "$provider_symbols" || ort_ready=0
-fi
-if [[ "$ort_ready" != 1 ]]; then
-  [[ "$ORT_BUILD" == */onnxruntime-wake-reduced ]] || {
-    echo "ERROR: refusing to clean an unexpected ONNX Runtime build directory" >&2
+[[ -f "$ET_PREFIX/include/executorch/extension/module/module.h" ]] || et_ready=0
+if [[ "$et_ready" != 1 ]]; then
+  [[ "$ET_BUILD" == */executorch-wake ]] || {
+    echo "ERROR: refusing to clean an unexpected ExecuTorch build directory" >&2
     exit 1
   }
-  rm -rf -- "$ORT_BUILD"
-  mkdir -p "$ORT_BUILD"
-  ln -s -- "$ORT_SOURCE" "$ort_source_for_cmake"
-  PYTHONPATH="$FLATBUFFERS_PYTHON:$ORT_SOURCE/tools/ci_build${PYTHONPATH:+:$PYTHONPATH}" \
-    "$ort_python" - "$OPS_CONFIG" "$ORT_BUILD" <<'PY'
-import sys
-from reduce_op_kernels import reduce_ops
-
-reduce_ops(
-    config_path=sys.argv[1],
-    build_dir=sys.argv[2],
-    enable_type_reduction=False,
-    use_cuda=False,
-    is_extended_minimal_build_or_higher=True,
-)
-PY
-  # ORT logging macros expand __FILE__ into compiled objects, so a build that
-  # records its own per-run directory would produce different bytes for the
-  # same inputs on every run.  Rewrite both the build directory and the source
-  # checkout to canonical prefixes so the reduced archives are reproducible
-  # and the wake-ort component cache can store them without collisions.
-  ort_repro_flags="-ffile-prefix-map=$ORT_BUILD=ort-build -ffile-prefix-map=$ORT_SOURCE=ort-src"
-  cmake -S "$ort_source_for_cmake/cmake" -B "$ORT_BUILD" \
-    -DPython_EXECUTABLE="$ort_python" \
-    -DCMAKE_BUILD_TYPE=MinSizeRel \
-    -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm \
-    -DCMAKE_C_COMPILER="${CROSS}gcc" \
-    -DCMAKE_CXX_COMPILER="${CROSS}g++" \
-    -DCMAKE_AR="${CROSS}ar" -DCMAKE_RANLIB="${CROSS}ranlib" \
-    -DCMAKE_STRIP="${CROSS}strip" \
-    -DCMAKE_C_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections $ort_repro_flags" \
-    -DCMAKE_CXX_FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections $ort_repro_flags" \
-    -Donnxruntime_CROSS_COMPILING=ON \
-    -Donnxruntime_BUILD_SHARED_LIB=OFF \
-    -Donnxruntime_BUILD_UNIT_TESTS=OFF \
-    -Donnxruntime_BUILD_BENCHMARKS=OFF \
-    -Donnxruntime_ENABLE_PYTHON=OFF \
-    -Donnxruntime_ENABLE_TRAINING=OFF \
-    -Donnxruntime_DISABLE_CONTRIB_OPS=ON \
-    -Donnxruntime_DISABLE_ML_OPS=ON \
-    -Donnxruntime_DISABLE_GENERATION_OPS=ON \
-    -Donnxruntime_DISABLE_OPTIONAL_TYPE=ON \
-    -Donnxruntime_DISABLE_SPARSE_TENSORS=ON \
-    -Donnxruntime_DISABLE_RTTI=ON \
-    -Donnxruntime_REDUCED_OPS_BUILD=ON \
-    -Donnxruntime_USE_FULL_PROTOBUF=OFF
-  cmake --build "$ORT_BUILD" --parallel "$JOBS"
+  rm -rf -- "$ET_BUILD"
+  mkdir -p "$ET_BUILD/src"
+  # ExecuTorch includes its own headers as <executorch/...> from the parent of
+  # its source directory, so the tree must be named exactly "executorch".  The
+  # staged tree is named for its input record, and CMake resolves symlinks, so
+  # copy it under that name (this also keeps the reviewed tree read-only).
+  et_source_for_cmake="$ET_BUILD/src/executorch"
+  cp -a -- "$ET_SOURCE" "$et_source_for_cmake"
+  if [[ -x /usr/bin/python3 ]]; then
+    et_python=/usr/bin/python3
+  else
+    et_python="$(command -v python3)"
+  fi
+  [[ -n "$et_python" && -x "$et_python" ]] || {
+    echo "ERROR: no usable host python3 interpreter" >&2
+    exit 1
+  }
+  # Logging macros expand __FILE__ into compiled objects; map the per-run
+  # source and build paths to canonical prefixes so identical inputs give
+  # identical archives and the wake-et component cache can store them.
+  et_flags="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections -ffile-prefix-map=$et_source_for_cmake=executorch -ffile-prefix-map=$ET_SOURCE=executorch -ffile-prefix-map=$ET_BUILD=et-build"
+  cat > "$ET_BUILD/armhf.cmake" <<EOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR armv7l)
+set(CMAKE_C_COMPILER "${CROSS}gcc")
+set(CMAKE_CXX_COMPILER "${CROSS}g++")
+set(CMAKE_AR "${CROSS}ar" CACHE FILEPATH "")
+set(CMAKE_RANLIB "${CROSS}ranlib" CACHE FILEPATH "")
+set(CMAKE_STRIP "${CROSS}strip" CACHE FILEPATH "")
+set(CMAKE_C_FLAGS_INIT "$et_flags")
+set(CMAKE_CXX_FLAGS_INIT "$et_flags")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+EOF
+  # KleidiAI is an AArch64 kernel library XNNPACK would download at configure
+  # time; it is off so the build uses only pinned, staged source.
+  cmake -S "$et_source_for_cmake" -B "$ET_BUILD/build" \
+    -DCMAKE_TOOLCHAIN_FILE="$ET_BUILD/armhf.cmake" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$ET_PREFIX" \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DPYTHON_EXECUTABLE="$et_python" \
+    -DEXECUTORCH_BUILD_XNNPACK=ON \
+    -DEXECUTORCH_XNNPACK_ENABLE_KLEIDI=OFF \
+    -DEXECUTORCH_BUILD_PORTABLE_OPS=OFF \
+    -DEXECUTORCH_BUILD_EXECUTOR_RUNNER=OFF \
+    -DEXECUTORCH_BUILD_EXTENSION_MODULE=ON \
+    -DEXECUTORCH_BUILD_EXTENSION_DATA_LOADER=ON \
+    -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON \
+    -DEXECUTORCH_BUILD_EXTENSION_FLAT_TENSOR=ON \
+    -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON \
+    -DEXECUTORCH_ENABLE_LOGGING=ON
+  cmake --build "$ET_BUILD/build" --parallel "$JOBS"
+  cmake --install "$ET_BUILD/build"
+  for archive in "${required_et_archives[@]}"; do
+    [[ -f "$ET_PREFIX/lib/$archive" ]] || {
+      echo "ERROR: ExecuTorch build did not produce $archive" >&2
+      exit 1
+    }
+  done
 fi
 
 mkdir -p "$(dirname -- "$OUTPUT")"
 make -C "$UI_SOURCE" \
   CROSS_COMPILE="$CROSS" CC=gcc \
   ARM_SPEEX_PREFIX="$SPEEX_PREFIX" \
-  RE2_ARCHIVE="$RE2_ARCHIVE" \
-  WAKE_ORT_SOURCE="$ORT_SOURCE" \
-  WAKE_ORT_BUILD="$ORT_BUILD" \
-  build/libreecho-waked-onnx-arm32
+  WAKE_ET_PREFIX="$ET_PREFIX" \
+  WAKE_PTE_DIR="$PTE_DIR" \
+  build/libreecho-waked-executorch-arm32
 relink_objects=(
   waked.wake.arm.o voice_aec.wake.arm.o voice_reference.wake.arm.o
   voice_dsp.wake.arm.o voice_stream.wake.arm.o wake_worker.wake.arm.o
   wake_led.wake.arm.o adapter_client.wake.arm.o adapter_server.wake.arm.o
-  log.wake.arm.o wake_engine_onnx.arm.o
+  log.wake.arm.o wake_engine_executorch.arm.o wake_classifier.arm.o
+  wake_features.arm.o
 )
 mkdir -p "$RELINK_OUTPUT"
 for object_name in "${relink_objects[@]}"; do
@@ -223,7 +221,7 @@ for object_name in "${relink_objects[@]}"; do
   install -m 0644 "$object" "$RELINK_OUTPUT/$object_name"
 done
 printf 'wakeword_relink_object_count=%s\n' "${#relink_objects[@]}"
-install -m 0755 "$UI_SOURCE/build/libreecho-waked-onnx-arm32" "$OUTPUT"
+install -m 0755 "$UI_SOURCE/build/libreecho-waked-executorch-arm32" "$OUTPUT"
 file -b "$OUTPUT" | grep -Eq 'ELF 32-bit.*ARM.*statically linked' || {
   echo "ERROR: wakeword runtime output is not static ARM32" >&2
   exit 1
