@@ -22,7 +22,7 @@ CROSS="${LIBREECHO_WAKE_CROSS:-/usr/bin/arm-linux-gnueabihf-}"
 JOBS="${JOBS:-$(nproc)}"
 ET_VERSION=1.6.0
 SPEEX_SHA=d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
-MEL_PTE_SHA=683fa959c393faa063c59f3f28fc28603b4876590b1da6dc457144a2233e1ad2
+MEL_PTE_SHA=d47b861b8a03638d4db91c36b8eeb8108a8eb1c3678f13dd75bd518d3f97d8e0
 EMBEDDING_PTE_SHA=1cac3347c9a88e9f5720a97a97a3808a6d8bde1da9bc1b2ff28b6999645725b2
 
 for tool in cmake make python3 autoconf automake libtoolize flock; do
