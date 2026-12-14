@@ -8,6 +8,10 @@ WAKE_MODEL="${4:?usage: package_feature.sh <waked> <mel-model> <embedding-model>
 PAYLOAD="${5:?usage: package_feature.sh <waked> <mel-model> <embedding-model> <wake-model> <payload> <manifest>}"
 MANIFEST="${6:?usage: package_feature.sh <waked> <mel-model> <embedding-model> <wake-model> <payload> <manifest>}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+if [[ -n "${LIBREECHO_MWW_MODELS:-}${LIBREECHO_WAKE_MWW_PREFIX:-}" ]]; then
+  : "${LIBREECHO_MWW_MODELS:?ERROR: dual packaging requires LIBREECHO_MWW_MODELS}"
+  : "${LIBREECHO_WAKE_MWW_PREFIX:?ERROR: dual packaging requires LIBREECHO_WAKE_MWW_PREFIX}"
+fi
 COMMON_LICENSE_DIR="$(dirname "$SCRIPT_DIR")/third-party-licenses"
 PIPELINE_ROOT="${LIBREECHO_PIPELINE_ROOT:?ERROR: set LIBREECHO_PIPELINE_ROOT explicitly}"
 PACKAGER="$PIPELINE_ROOT/package_feature_payload.sh"
@@ -54,7 +58,7 @@ if readelf -l "$WAKED" | grep -q 'Requesting program interpreter'; then
   exit 1
 fi
 
-root="$(mktemp -d /tmp/libreecho-wakeword-feature.XXXXXX)"
+root="$(mktemp -d "${TMPDIR:-/tmp}/libreecho-wakeword-feature.XXXXXX")"
 trap 'rm -rf "$root"' EXIT
 model_root="$root/usr/local/share/libreecho/openwakeword"
 license_root="$root/usr/local/share/licenses/libreecho-openwakeword"
@@ -74,5 +78,12 @@ for input in "$COMMON_LICENSE_DIR"/*; do
   }
   install -m 0644 "$input" "$runtime_license_root/$(basename "$input")"
 done
+
+# Keep the six positional arguments and the legacy payload unchanged unless
+# both additive microWakeWord inputs are explicitly supplied.
+if [[ -n "${LIBREECHO_MWW_MODELS:-}" ]]; then
+  python3 "$SCRIPT_DIR/stage_micro_wake_word.py" \
+    "$LIBREECHO_MWW_MODELS" "$LIBREECHO_WAKE_MWW_PREFIX" "$root"
+fi
 
 "$PACKAGER" wakeword "$root" "$PAYLOAD" "$MANIFEST"

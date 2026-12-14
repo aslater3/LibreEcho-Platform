@@ -28,6 +28,13 @@ TOOLS_DIR = Path(__file__).resolve().parent
 # Import them here so the CI suite, which names this module, runs them too.
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+from wakeword.test_dual_packaging import (  # noqa: E402,F401
+    DualBuildGlueTests,
+    DualModelStagingTests,
+    DualRealPackagingTests,
+    DualWakewordImageTests,
+    MicroWakeWordOperatorTests,
+)
 from test_reconcile_topology_failure import (  # noqa: E402,F401
     PreserveFailureLogsTests,
     TopologyFailureTests,

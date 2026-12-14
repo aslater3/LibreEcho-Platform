@@ -1420,6 +1420,38 @@ def validate_target_identity_parsers(entries: dict[str, Entry]) -> None:
         fail("\n".join(errors))
 
 
+def validate_wakeword_backends(wakeword: object, files: object) -> None:
+    """Independently require complete dual model/license closure when advertised."""
+    if not isinstance(wakeword, dict) or not isinstance(files, dict):
+        fail("dual wakeword manifest is malformed")
+        return
+    micro_root = "usr/local/share/libreecho/openwakeword/microwakeword/"
+    micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
+    has_micro = any(isinstance(path, str) and path.startswith((micro_root, micro_license))
+                    for path in files)
+    advertised = "engines" in wakeword or "model_licenses" in wakeword
+    if not has_micro and not advertised:
+        return  # Existing ExecuTorch-only images retain their contract.
+    if (not has_micro or wakeword.get("engines") != [
+            "openwakeword-executorch", "microwakeword-tflm"] or
+            wakeword.get("model_licenses") != {
+                "openwakeword-executorch": "CC-BY-NC-SA-4.0",
+                "microwakeword-tflm": "Apache-2.0",
+            }):
+        fail("dual wakeword backend/license manifest is incomplete or mismatched")
+    required = [
+        micro_root + f"{name}/{name}.{extension}"
+        for name in ("alexa", "vad") for extension in ("json", "tflite")
+    ] + [micro_license + name for name in (
+        "LICENSE.txt", "NOTICE.txt", "runtime/TFLM-LICENSE.txt",
+        "runtime/flatbuffers-LICENSE.txt", "runtime/kissfft-COPYING.txt",
+        "runtime/eyalroz-printf-LICENSE.txt",
+    )]
+    for path in required:
+        if path not in files:
+            fail(f"dual wakeword payload member missing: {path}")
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        schema_version: int,
                        expected_image_profile: str,
@@ -1706,6 +1738,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                     "external wakeword payload contains an unsafe file "
                     f"record: {relative!r}"
                 )
+        validate_wakeword_backends(wakeword, files)
         if "usr/local/sbin/libreecho-waked" in entries:
             fail("external wakeword daemon leaked into the boot ramdisk")
     elif wakeword.get("enabled"):

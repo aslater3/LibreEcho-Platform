@@ -20,6 +20,18 @@ PTE_DIR="${LIBREECHO_WAKE_PTE_DIR:?ERROR: set LIBREECHO_WAKE_PTE_DIR to the pinn
 RELINK_OUTPUT="${LIBREECHO_WAKE_RELINK_OUTPUT:?ERROR: set LIBREECHO_WAKE_RELINK_OUTPUT to an immutable run-local directory}"
 CROSS="${LIBREECHO_WAKE_CROSS:-/usr/bin/arm-linux-gnueabihf-}"
 JOBS="${JOBS:-$(nproc)}"
+# Optional additive runtime, built separately through the #341/#401 interface.
+# No prefix retains the existing ExecuTorch-only build contract.
+MWW_PREFIX="${LIBREECHO_WAKE_MWW_PREFIX:-}"
+if [[ -n "$MWW_PREFIX" ]]; then
+  for input in include/microwakeword/operators.h lib/libtflm-micro.a \
+      lib/libmicrowakeword-frontend.a; do
+    [[ -f "$MWW_PREFIX/$input" && ! -L "$MWW_PREFIX/$input" ]] || {
+      echo "ERROR: incomplete microWakeWord runtime prefix: $input" >&2
+      exit 1
+    }
+  done
+fi
 ET_VERSION=1.6.0
 SPEEX_SHA=d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
 MEL_PTE_SHA=d47b861b8a03638d4db91c36b8eeb8108a8eb1c3678f13dd75bd518d3f97d8e0
@@ -81,10 +93,10 @@ done
 }
 
 if [[ ! -f "$SPEEX_PREFIX/lib/libspeexdsp.a" ]]; then
-  speex_work="$(mktemp -d /tmp/libreecho-speex-arm32.XXXXXX)"
+  speex_work="$(mktemp -d "${TMPDIR:-/tmp}/libreecho-speex-arm32.XXXXXX")"
   cleanup_speex_work() {
     if [[ -n "${speex_work:-}" && -d "$speex_work" &&
-          "$speex_work" == /tmp/libreecho-speex-arm32.* ]]; then
+          "$speex_work" == "${TMPDIR:-/tmp}"/libreecho-speex-arm32.* ]]; then
       rm -rf -- "$speex_work"
     fi
   }
@@ -198,12 +210,21 @@ EOF
 fi
 
 mkdir -p "$(dirname -- "$OUTPUT")"
-make -C "$UI_SOURCE" \
-  CROSS_COMPILE="$CROSS" CC=gcc \
-  ARM_SPEEX_PREFIX="$SPEEX_PREFIX" \
-  WAKE_ET_PREFIX="$ET_PREFIX" \
-  WAKE_PTE_DIR="$PTE_DIR" \
-  build/libreecho-waked-executorch-arm32
+wake_target=build/libreecho-waked-executorch-arm32
+wake_make_args=(
+  CROSS_COMPILE="$CROSS" CC=gcc
+  ARM_SPEEX_PREFIX="$SPEEX_PREFIX"
+  WAKE_ET_PREFIX="$ET_PREFIX" WAKE_PTE_DIR="$PTE_DIR"
+)
+if [[ -n "$MWW_PREFIX" ]]; then
+  wake_target=build/libreecho-waked-dual-arm32
+  wake_make_args+=(
+    WAKE_TFLM_INCLUDE="$MWW_PREFIX/include"
+    WAKE_TFLM_LIB="$MWW_PREFIX/lib/libtflm-micro.a"
+    WAKE_TFLM_FRONTEND_LIB="$MWW_PREFIX/lib/libmicrowakeword-frontend.a"
+  )
+fi
+make -C "$UI_SOURCE" "${wake_make_args[@]}" "$wake_target"
 relink_objects=(
   waked.wake.arm.o voice_aec.wake.arm.o voice_reference.wake.arm.o
   voice_dsp.wake.arm.o voice_stream.wake.arm.o wake_worker.wake.arm.o
@@ -211,9 +232,31 @@ relink_objects=(
   log.wake.arm.o wake_engine_executorch.arm.o wake_classifier.arm.o
   wake_features.arm.o
 )
+if [[ -n "$MWW_PREFIX" ]]; then
+  # Ask the UI Makefile for the exact linked objects; never sweep stale .o
+  # files out of a reused build directory into the corresponding-source offer.
+  relink_list="$(make -s --no-print-directory -C "$UI_SOURCE" \
+    "${wake_make_args[@]}" \
+    --eval='libreecho-platform-relink:;@printf "%s\n" $(WAKE_DUAL_ARM_OBJECTS)' \
+    libreecho-platform-relink)"
+  [[ -n "$relink_list" ]] || {
+    echo "ERROR: UI Makefile does not export WAKE_DUAL_ARM_OBJECTS" >&2
+    exit 1
+  }
+  mapfile -t relink_objects <<< "$relink_list"
+fi
 mkdir -p "$RELINK_OUTPUT"
 for object_name in "${relink_objects[@]}"; do
-  object="$UI_SOURCE/build/$object_name"
+  if [[ -n "$MWW_PREFIX" ]]; then
+    [[ "$object_name" == build/*.o && "$object_name" != *..* ]] || {
+      echo "ERROR: unsafe dual wakeword relink object: $object_name" >&2
+      exit 1
+    }
+    object="$UI_SOURCE/$object_name"
+    object_name="$(basename -- "$object_name")"
+  else
+    object="$UI_SOURCE/build/$object_name"
+  fi
   [[ -f "$object" && ! -L "$object" ]] || {
     echo "ERROR: wakeword relink object is missing or unsafe: $object" >&2
     exit 1
@@ -221,7 +264,7 @@ for object_name in "${relink_objects[@]}"; do
   install -m 0644 "$object" "$RELINK_OUTPUT/$object_name"
 done
 printf 'wakeword_relink_object_count=%s\n' "${#relink_objects[@]}"
-install -m 0755 "$UI_SOURCE/build/libreecho-waked-executorch-arm32" "$OUTPUT"
+install -m 0755 "$UI_SOURCE/$wake_target" "$OUTPUT"
 file -b "$OUTPUT" | grep -Eq 'ELF 32-bit.*ARM.*statically linked' || {
   echo "ERROR: wakeword runtime output is not static ARM32" >&2
   exit 1

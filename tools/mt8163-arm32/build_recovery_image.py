@@ -2107,7 +2107,22 @@ def add_wakeword_external_payload(payload: Path, payload_manifest: Path,
                 not isinstance(record, dict) or
                 not re.fullmatch(r"[0-9a-f]{64}", str(record.get("sha256", "")))):
             raise SystemExit(f"ERROR: unsafe wakeword feature file record: {relative!r}")
-    manifest["wakeword"] = {
+    micro_root = "usr/local/share/libreecho/openwakeword/microwakeword/"
+    micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
+    dual = any(path.startswith((micro_root, micro_license)) for path in feature_files)
+    if dual:
+        required_micro = [
+            micro_root + f"{name}/{name}.{extension}"
+            for name in ("alexa", "vad") for extension in ("json", "tflite")
+        ] + [micro_license + name for name in (
+            "LICENSE.txt", "NOTICE.txt", "runtime/TFLM-LICENSE.txt",
+            "runtime/flatbuffers-LICENSE.txt", "runtime/kissfft-COPYING.txt",
+            "runtime/eyalroz-printf-LICENSE.txt",
+        )]
+        for required in required_micro:
+            if required not in feature_files:
+                raise SystemExit(f"ERROR: dual wakeword feature member missing: {required}")
+    wakeword_record: dict[str, object] = {
         "enabled": True,
         "activation": "automatic-after-microphone",
         "autostart": True,
@@ -2132,6 +2147,17 @@ def add_wakeword_external_payload(payload: Path, payload_manifest: Path,
             "files": feature_files,
         },
     }
+    if dual:
+        # Availability is additive; legacy fields and startup/default-selection
+        # semantics remain unchanged. Including MWW does not clear OWW's license.
+        wakeword_record["engines"] = [
+            "openwakeword-executorch", "microwakeword-tflm",
+        ]
+        wakeword_record["model_licenses"] = {
+            "openwakeword-executorch": "CC-BY-NC-SA-4.0",
+            "microwakeword-tflm": "Apache-2.0",
+        }
+    manifest["wakeword"] = wakeword_record
 
 
 def read_external_feature(
