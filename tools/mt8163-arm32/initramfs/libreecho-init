@@ -2154,6 +2154,11 @@ activate_feature_transaction()
             v3_running=$(running_slot_id)
             if [ "$v3_slot" != "$v3_running" ]; then
                 "$transaction" rollback || return 1
+                # Rollback owns pending and generation.lock until retirement.
+                # Only after it succeeds, retry the shared locked publisher in
+                # this boot; the background worker may already have deferred.
+                # Isolate its globals and never run candidate health here.
+                ( ota_health_confirm_worker rollback-terminal-only )
             else
                 v3_bcb=$(/usr/local/sbin/libreecho-bootctl status "$v3_running") || return 1
                 v3_success=$(printf '%s\n' "$v3_bcb" | $BB sed -n "s/^slot_${v3_slot}_success=//p")
@@ -2247,6 +2252,7 @@ stop_ui_voice_owners()
 start_ui_services()
 {
     [ -x /usr/local/sbin/libreecho-web ] || {
+        [ -z "${OTA_ACTIVATION_DONE:-}" ] || : > "$OTA_ACTIVATION_DONE"
         log ui-services-not-installed
         return 0
     }
@@ -2264,6 +2270,7 @@ start_ui_services()
         [ -n "$feature_error" ] || feature_error=target_activation_failed
         log ui-services-degraded-by-feature-transaction
     fi
+    [ -z "${OTA_ACTIVATION_DONE:-}" ] || : > "$OTA_ACTIVATION_DONE"
     feature_status=/data/libreecho/update/features-status
     $BB mkdir -p /data/libreecho/update
     { printf 'features_state=%s\nfeatures_error=%s\n' "$features_state" "$feature_error"; } > "$feature_status.tmp" &&
@@ -2398,9 +2405,7 @@ start_ui_services()
     [ "$feature_degraded" = 1 ] || start_persisted_feature_services
     return 0
 }
-start_ui_services &
-log ui-services-autostart-started
-
+# Define the shared terminal publisher before either asynchronous caller starts.
 ota_health_confirm_worker()
 {
     [ "$IMAGE_PROFILE" = ota ] || return 0
@@ -2695,8 +2700,11 @@ ota_health_confirm_worker()
 
     # The only authorization this worker accepts for removing a surviving live
     # record or the staged tree is the packaged helper's read-only rollback
-    # evidence: the signed staged manifest, the durable prepared journal, the
-    # BCB the bootloader fell back from, and the untouched feature state.  The
+    # evidence. For v3 this binds the complete history to the signed retained
+    # staged manifest and confirmed fallback BCB, with no live records, under
+    # generation.lock; the failed generation may already have been collected.
+    # Legacy helpers instead prove their durable prepared journal and untouched
+    # feature state. The
     # `rolled-back` record is inert history -- unsigned, in userdata, and
     # replaceable by any writer -- so its shape and selected fields are never
     # treated as authorization, and the evidence must name the same transaction
@@ -2781,6 +2789,19 @@ ota_health_confirm_worker()
     # unless the history record names the slot that actually rolled back.
     ota_rollback_resume_terminal()
     {
+        # Proof takes generation.lock. Only the synchronous foreground call
+        # may run before restore-boot-store and activate-committed finish.
+        if [ "$rollback_caller" != rollback-terminal-only ]; then
+            activation_wait=0
+            while [ -n "${OTA_ACTIVATION_DONE:-}" ] && [ ! -f "$OTA_ACTIVATION_DONE" ]; do
+                if [ "$activation_wait" -ge 60 ]; then
+                    log ota-rollback-proof-deferred-activation-busy
+                    return 0
+                fi
+                $BB sleep 1
+                activation_wait=$((activation_wait + 1))
+            done
+        fi
         resume_state=$($BB sed -n 's/^state=//p' /data/libreecho/update/state 2>/dev/null)
         case "$resume_state" in
             restarting)
@@ -2959,7 +2980,9 @@ ota_health_confirm_worker()
     # boot decides what it is for.  It runs once the running slot is known, so
     # the finalized history record it finds can be checked against the slot that
     # actually booted.
+        rollback_caller=${1:-}
     ota_rollback_resume_terminal
+    [ "$rollback_caller" != rollback-terminal-only ] || return 0
     bh_running=$running_slot
     [ -n "$bh_running" ] || bh_running=-
     bh_selected=$selected_slot
@@ -2969,6 +2992,7 @@ ota_health_confirm_worker()
         CONFIRM_MODE=ota
         log ota-health-confirm-pending
         pmsg_marker ota-health-pending
+        pending_schema=$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending)
         pending_slot=$($BB sed -n 's/^slot=//p' /data/libreecho/update/pending)
         bh_mode_value=ota
         bh_pending=$pending_slot
@@ -3057,7 +3081,17 @@ ota_health_confirm_worker()
     case "$pending_slot:$selected_slot" in
         a:a|b:b) ;;
         a:b|b:a)
-            if [ "$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending 2>/dev/null)" = 2 ]; then
+            if [ "$pending_schema" = 3 ]; then
+                # The foreground activation path owns whole-generation rollback
+                # under generation.lock. It verifies pending, records history,
+                # clears pending/pins and only then runs GC. Never move pending
+                # here: activation may be between signature verification and
+                # its manifest-hash binding, and losing the file there disables
+                # every feature for this boot. Do not compete for its lock either.
+                log ota-v3-fallback-owned-by-activation
+                return 0
+            fi
+            if [ "$pending_schema" = 2 ]; then
                 if [ -r /data/libreecho/update/feature-commit ]; then
                     # The helper acts inside the update root a UI-triggered
                     # check or install stages into: it records its fallback
@@ -3605,6 +3639,10 @@ ota_health_confirm_worker()
 # Persistent local services (#170) wait for this marker, so they can never
 # affect a candidate's health check. A worker that reboots for a rollback never
 # writes it, which is correct: user services do not run on a failed candidate.
+OTA_ACTIVATION_DONE=/run/libreecho-control/activation-done
+start_ui_services &
+log ui-services-autostart-started
+
 OTA_HEALTH_SETTLED=${OTA_HEALTH_SETTLED:-/run/libreecho/ota-health-settled}
 if [ "$IMAGE_PROFILE" = ota ]; then
     ( ota_health_confirm_worker; : > "$OTA_HEALTH_SETTLED" ) &
