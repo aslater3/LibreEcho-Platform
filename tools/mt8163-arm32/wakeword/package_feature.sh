@@ -61,6 +61,9 @@ fi
 root="$(mktemp -d "${TMPDIR:-/tmp}/libreecho-wakeword-feature.XXXXXX")"
 trap 'rm -rf "$root"' EXIT
 model_root="$root/usr/local/share/libreecho/openwakeword"
+if [[ -n "${LIBREECHO_MWW_MODELS:-}" ]]; then
+  model_root="$root/usr/local/share/libreecho/wakeword/openwakeword"
+fi
 license_root="$root/usr/local/share/licenses/libreecho-openwakeword"
 install -d "$root/usr/local/sbin" "$model_root" "$license_root"
 install -m 0755 "$WAKED" "$root/usr/local/sbin/libreecho-waked"

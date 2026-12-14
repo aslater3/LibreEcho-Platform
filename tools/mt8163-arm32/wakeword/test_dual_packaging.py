@@ -171,9 +171,50 @@ class DualWakewordImageTests(unittest.TestCase):
         builder.add_wakeword_external_payload(self.payload, path, manifest)
         return manifest["wakeword"]
 
-    def add_micro(self):
-        for path in self.micro_files:
+    def add_micro(self, legacy=False):
+        if not legacy:
+            self.oww_files = [path.replace(
+                "usr/local/share/libreecho/openwakeword/",
+                "usr/local/share/libreecho/wakeword/openwakeword/") for path in self.oww_files]
+            self.feature["files"] = {path.replace(
+                "usr/local/share/libreecho/openwakeword/",
+                "usr/local/share/libreecho/wakeword/openwakeword/"): record
+                for path, record in self.feature["files"].items()}
+        paths = self.micro_files if not legacy else [path.replace(
+            "libreecho/wakeword/microwakeword/", "libreecho/openwakeword/microwakeword/")
+            for path in self.micro_files]
+        for path in paths:
             self.feature["files"][path] = {"sha256": "b" * 64}
+
+    def test_existing_nested_dual_payload_remains_accepted(self):
+        self.add_micro(legacy=True)
+        manifest = self.build_manifest()
+        verifier.validate_wakeword_backends(manifest, self.feature["files"])
+
+    def test_mixed_roots_rejected_even_with_complete_models(self):
+        self.add_micro()
+        manifest = self.build_manifest()
+        for path in (
+            "usr/local/share/libreecho/openwakeword/alexa_v0.1.onnx",
+            "usr/local/share/libreecho/openwakeword/microwakeword/vad/vad.json",
+        ):
+            with self.subTest(path=path):
+                self.feature["files"][path] = {"sha256": "a" * 64}
+                with self.assertRaisesRegex(SystemExit, "mixed wakeword"):
+                    self.build_manifest()
+                with self.assertRaisesRegex(SystemExit, "mixed wakeword"):
+                    verifier.validate_wakeword_backends(manifest, self.feature["files"])
+                del self.feature["files"][path]
+
+    def test_new_oww_root_alone_cannot_downgrade_to_single_engine(self):
+        self.add_micro()
+        manifest = self.build_manifest()
+        for path in self.micro_files:
+            del self.feature["files"][path]
+        with self.assertRaisesRegex(SystemExit, "dual wakeword feature member missing"):
+            self.build_manifest()
+        with self.assertRaisesRegex(SystemExit, "dual wakeword payload member missing"):
+            verifier.validate_wakeword_backends(manifest, self.feature["files"])
 
     def test_legacy_contract_is_unchanged(self):
         manifest = self.build_manifest()
@@ -212,6 +253,8 @@ class DualWakewordImageTests(unittest.TestCase):
                 saved = self.feature["files"].pop(path)
                 with self.assertRaisesRegex(SystemExit, "wakeword feature member missing"):
                     self.build_manifest()
+                with self.assertRaisesRegex(SystemExit, "wakeword payload member missing"):
+                    verifier.validate_wakeword_backends({}, self.feature["files"])
                 self.feature["files"][path] = saved
 
     def test_verifier_rejects_downgraded_or_false_dual_advertisement(self):
@@ -224,7 +267,9 @@ class DualWakewordImageTests(unittest.TestCase):
                 verifier.validate_wakeword_backends(changed, self.feature["files"])
         with self.assertRaisesRegex(SystemExit, "backend/license"):
             verifier.validate_wakeword_backends(manifest,
-                {path: record for path, record in self.feature["files"].items()
+                {path.replace("libreecho/wakeword/openwakeword/",
+                              "libreecho/openwakeword/"): record
+                 for path, record in self.feature["files"].items()
                  if path in self.oww_files})
 
     def test_payload_identity_and_unsafe_records_remain_fail_closed(self):
@@ -346,8 +391,16 @@ class DualRealPackagingTests(unittest.TestCase):
             # and notice bytes must survive the real packaging boundary intact.
             for relative, metadata in records["legacy"].items():
                 if relative != "usr/local/sbin/libreecho-waked":
-                    self.assertEqual(records["dual"][relative], metadata, relative)
-            self.assertTrue(set(records["dual"]) > set(records["legacy"]))
+                    relocated = relative.replace("libreecho/openwakeword/",
+                                                 "libreecho/wakeword/openwakeword/")
+                    self.assertEqual(records["dual"][relocated], metadata, relative)
+            self.assertFalse(any(path.startswith("usr/local/share/libreecho/openwakeword/")
+                                 for path in records["dual"]))
+            for word in ("alexa", "vad"):
+                for extension in ("json", "tflite"):
+                    self.assertIn(f"{stage.MODEL_ROOT}/{word}/{word}.{extension}",
+                                  records["dual"])
+            self.assertGreater(len(records["dual"]), len(records["legacy"]))
 
 
 class MicroWakeWordOperatorTests(unittest.TestCase):

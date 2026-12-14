@@ -1451,10 +1451,27 @@ def validate_wakeword_backends(wakeword: object, files: object) -> None:
     if not isinstance(wakeword, dict) or not isinstance(files, dict):
         fail("dual wakeword manifest is malformed")
         return
-    micro_root = "usr/local/share/libreecho/openwakeword/microwakeword/"
+    old = "usr/local/share/libreecho/openwakeword/"
+    new = "usr/local/share/libreecho/wakeword/"
+    modern = any(isinstance(path, str) and path.startswith(new) for path in files)
+    if modern and any(isinstance(path, str) and path.startswith(old) for path in files):
+        fail("mixed wakeword model layouts")
+    oww_root = new + "openwakeword/" if modern else old
+    for path in (
+        "usr/local/sbin/libreecho-waked",
+        *[oww_root + name for name in (
+            "melspectrogram.onnx", "embedding_model.onnx", "alexa_v0.1.onnx")],
+        *["usr/local/share/licenses/libreecho-openwakeword/" + name for name in (
+            "MODEL-LICENSE.txt", "CC-BY-NC-SA-4.0.txt", "runtime/RUNTIME-NOTICES.txt",
+            "runtime/ONNX-Runtime-MIT.txt", "runtime/SpeexDSP-COPYING.txt")],
+    ):
+        if path not in files:
+            fail(f"external wakeword payload member missing: {path}")
+    micro_root = new + "microwakeword/" if modern else old + "microwakeword/"
     micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
-    has_micro = any(isinstance(path, str) and path.startswith((micro_root, micro_license))
-                    for path in files)
+    has_micro = modern or any(
+        isinstance(path, str) and path.startswith((micro_root, micro_license))
+        for path in files)
     advertised = "engines" in wakeword or "model_licenses" in wakeword
     if not has_micro and not advertised:
         return  # Existing ExecuTorch-only images retain their contract.
@@ -1747,19 +1764,6 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
         files = payload.get("files")
         if not isinstance(files, dict) or not files:
             fail("external wakeword payload file manifest is missing")
-        for required in (
-            "usr/local/sbin/libreecho-waked",
-            "usr/local/share/libreecho/openwakeword/melspectrogram.onnx",
-            "usr/local/share/libreecho/openwakeword/embedding_model.onnx",
-            "usr/local/share/libreecho/openwakeword/alexa_v0.1.onnx",
-            "usr/local/share/licenses/libreecho-openwakeword/MODEL-LICENSE.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/CC-BY-NC-SA-4.0.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/RUNTIME-NOTICES.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/ONNX-Runtime-MIT.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/SpeexDSP-COPYING.txt",
-        ):
-            if required not in files:
-                fail(f"external wakeword payload member missing: {required}")
         for relative, record in files.items():
             if (not isinstance(relative, str) or not relative or
                     relative.startswith("/") or "//" in relative or

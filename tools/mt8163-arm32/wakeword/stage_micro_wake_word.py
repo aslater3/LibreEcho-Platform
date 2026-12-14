@@ -14,7 +14,7 @@ import re
 import shutil
 
 HERE = Path(__file__).resolve().parent
-MODEL_ROOT = "usr/local/share/libreecho/openwakeword/microwakeword"
+MODEL_ROOT = "usr/local/share/libreecho/wakeword/microwakeword"
 LICENSE_ROOT = "usr/local/share/licenses/libreecho-microwakeword"
 RUNTIME_LICENSES = (
     "TFLM-LICENSE.txt", "flatbuffers-LICENSE.txt", "kissfft-COPYING.txt",

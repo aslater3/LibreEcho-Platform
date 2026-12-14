@@ -1,7 +1,8 @@
 # Dual wakeword Platform interface
 
 This is additive packaging, not a change to feature policy, the default engine,
-init-service arguments, OTA semantics or model redistribution clearance.
+OTA semantics or model redistribution clearance. The companion UI change owns
+init-service arguments and runtime compatibility for the new common model root.
 
 ## UI / Product handoff
 
@@ -22,11 +23,21 @@ init-service arguments, OTA semantics or model redistribution clearance.
   enabled only by supplying **both** `LIBREECHO_WAKE_MWW_PREFIX` and
   `LIBREECHO_MWW_MODELS`. The latter uses #341's per-word staging layout:
   `alexa/alexa.{json,tflite}`, `vad/vad.{json,tflite}`, etc.
-- Both ONNX model hashes and their existing filenames are retained. Additional
-  models install below the **existing** `usr/local/share/libreecho/openwakeword`
-  root, under `microwakeword/alexa/alexa.{json,tflite}` and equivalent word
-  directories. The unchanged init service passes that common root as
-  `--model-dir`; the dual engine must resolve its MWW subtree below it.
+- Both ONNX model hashes and their existing filenames are retained. New dual
+  payloads install sibling engine directories below
+  `usr/local/share/libreecho/wakeword/`: `openwakeword/` holds the three ONNX
+  files, while `microwakeword/` holds `alexa/alexa.{json,tflite}`,
+  `vad/vad.{json,tflite}` and any additional validated per-word pairs.
+  UI #629 owns the companion init `--model-dir` and runtime lookup change;
+  it must use this common root for new dual payloads and retain fallback for
+  existing `usr/local/share/libreecho/openwakeword` payloads.
+- With neither dual input supplied, packaging retains the legacy single-engine
+  paths and six-argument contract unchanged. Already-built legacy single-engine
+  and nested dual payload manifests remain accepted. Builder and independent
+  verifier reject mixed old/new roots and partial dual model/license closures.
+  Models are immutable feature-payload contents, replaced atomically on update:
+  no on-device move script or owner-model-directory migration is required or
+  performed. Persisted owner models must not be moved or deleted.
 - The mandatory Alexa and VAD v2 models and JSON metadata are digest-pinned to
   `esphome/micro-wake-word-models` commit
   `40ff33f57f8fc6ad71a75ef085abbf742495b225`. Additional per-word pairs receive
@@ -115,8 +126,8 @@ merge of #341's replacement-only product contract:
 | Source | Inclusion / deliberate divergence |
 | --- | --- |
 | #341 `5357a395ef0482479ab10edc2d467bbdeccd899c` | Tom Grozev's runtime builder, generator, operator config, smoke loader and build test are retained byte-for-byte. This includes absolute-path canonicalization, private dependency staging/downloader stamps, deterministic archives and the installed headers/license interface. |
-| #341 `be207067843fcfa8ab56eaf6215373cf4bc6685c` | Retain its Apache model license/notice and per-word input layout. Adapt model staging to a subtree of the existing common model root; additionally pin required JSON metadata and copy all four dependency license texts from the runtime prefix. Do not adopt its four-argument replacement packager, new top-level model path, removal of OWW licenses/models, deletion of `build_runtime.sh`, or single-MWW image engine claim. |
-| #341 `7a91962eb` companion init fixture | Not copied: it changes the runtime/startup contract for the replacement backend. The current branch keeps its existing init/fixture behavior; UI owns dual backend selection beneath the unchanged model root. |
+| #341 `be207067843fcfa8ab56eaf6215373cf4bc6685c` | Retain its Apache model license/notice and per-word input layout. Adapt model staging to sibling engine directories under `wakeword/` per [Tom's #375 layout review](https://github.com/aslater3/LibreEcho-Platform/pull/375#issuecomment-7714693314); additionally pin required JSON metadata and copy all four dependency license texts from the runtime prefix. Do not adopt its four-argument replacement packager, removal of OWW licenses/models, deletion of `build_runtime.sh`, or single-MWW image engine claim. |
+| #341 `7a91962eb` companion init fixture | Not copied: it changes the runtime/startup contract for the replacement backend. The current branch delegates init/fixture behavior to UI, including the paired new common-root selection and legacy-payload fallback. |
 | #375 `9a28fba47` and `06960c3f5` | Preserve Andy Slater's ExecuTorch integration and Nick Lange's single-matmul mel-program pin. No ET/PTE pin, existing Makefile variable, positional interface or default selection is removed. |
 | Image contracts | Keep all existing required OWW members and legacy metadata; require complete MWW model/license closure only when present or advertised. The independent verifier rejects partial/downgraded advertisements. The Radar staging test compares actual legacy metadata with its historical baseline in addition to pinning the changed function. |
 

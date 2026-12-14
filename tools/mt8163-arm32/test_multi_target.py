@@ -796,7 +796,7 @@ class RadarTreeDiffTests(unittest.TestCase):
             # function and prove legacy payload metadata remains byte-for-byte
             # equivalent to the baseline before exempting its source text.
             wakeword_reviewed = {
-                'add_wakeword_external_payload': 'dfeed8c38969c20e83597a02b5e368b4922737763085dd83f8395d35bf4f73b3'}
+                'add_wakeword_external_payload': 'da2083cc9ae2d0dfeca2c2bc652f65d237e3d02ae5b883c5d012f11e7d292350'}
             for name, digest in wakeword_reviewed.items():
                 candidate_source = new_functions[name]
                 assert candidate_source is not None

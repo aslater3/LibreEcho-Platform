@@ -2084,11 +2084,22 @@ def add_wakeword_external_payload(payload: Path, payload_manifest: Path,
     feature_files = feature.get("files")
     if not isinstance(feature_payload, dict) or not isinstance(feature_files, dict):
         raise SystemExit("ERROR: wakeword feature manifest lacks payload/files records")
+    legacy_root = "usr/local/share/libreecho/openwakeword/"
+    common_root = "usr/local/share/libreecho/wakeword/"
+    names = [path for path in feature_files if isinstance(path, str)]
+    modern = any(path.startswith(common_root) for path in names)
+    if modern and any(path.startswith(legacy_root) for path in names):
+        raise SystemExit("ERROR: mixed wakeword model layouts")
+    oww_root = common_root + "openwakeword/" if modern else legacy_root
+    micro_root = (common_root + "microwakeword/" if modern
+                  else legacy_root + "microwakeword/")
+    micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
+    dual = modern or any(path.startswith((micro_root, micro_license)) for path in names)
     required_files = (
         "usr/local/sbin/libreecho-waked",
-        "usr/local/share/libreecho/openwakeword/melspectrogram.onnx",
-        "usr/local/share/libreecho/openwakeword/embedding_model.onnx",
-        "usr/local/share/libreecho/openwakeword/alexa_v0.1.onnx",
+        oww_root + "melspectrogram.onnx",
+        oww_root + "embedding_model.onnx",
+        oww_root + "alexa_v0.1.onnx",
         "usr/local/share/licenses/libreecho-openwakeword/MODEL-LICENSE.txt",
         "usr/local/share/licenses/libreecho-openwakeword/CC-BY-NC-SA-4.0.txt",
         "usr/local/share/licenses/libreecho-openwakeword/runtime/RUNTIME-NOTICES.txt",
@@ -2110,9 +2121,6 @@ def add_wakeword_external_payload(payload: Path, payload_manifest: Path,
                 not isinstance(record, dict) or
                 not re.fullmatch(r"[0-9a-f]{64}", str(record.get("sha256", "")))):
             raise SystemExit(f"ERROR: unsafe wakeword feature file record: {relative!r}")
-    micro_root = "usr/local/share/libreecho/openwakeword/microwakeword/"
-    micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
-    dual = any(path.startswith((micro_root, micro_license)) for path in feature_files)
     if dual:
         required_micro = [
             micro_root + f"{name}/{name}.{extension}"
