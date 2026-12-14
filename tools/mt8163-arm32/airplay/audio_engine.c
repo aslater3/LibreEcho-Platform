@@ -3002,6 +3002,24 @@ static int16_t biscuit_render_s16(struct biscuit_dsp *dsp, int32_t mixed)
 	return (int16_t)lrintf(y);
 }
 
+#ifdef LIBREECHO_TARGET_LIDAR
+/*
+ * The owner equaliser and boost (tone.conf, boost.conf) for the Lidar chain.
+ * lidar_dsp.h replaces speaker_dsp_process there, so without this stage the
+ * owner settings were read and logged but never reached the speaker.  The
+ * stages run before lidar_dsp_process_f.  Both equalisers are linear, so the
+ * result matches the order of the other chains (speaker EQ, owner EQ, boost,
+ * then MBCL), and the Lidar MBCL still protects the boosted programme.  With
+ * every owner stage flat the sample passes untouched, as before.
+ */
+static inline float lidar_owner_stage(struct speaker_dsp *speaker, float x)
+{
+	if (!speaker_dsp_owner_active(speaker))
+		return x;
+	return speaker_dsp_owner_bus_f(speaker, x);
+}
+#endif
+
 static void render_period(struct source_bus *sources,
 			  const int16_t *sendspin, size_t sendspin_frames,
 			  int16_t *output,
@@ -3052,7 +3070,8 @@ static void render_period(struct source_bus *sources,
 
 #ifdef LIBREECHO_TARGET_LIDAR
 			if (speaker_profile.lidar_chain)
-				y = lidar_dsp_process_f(&lidar_storage, wide);
+				y = lidar_dsp_process_f(&lidar_storage,
+					lidar_owner_stage(speaker, wide));
 			else
 #endif
 			if (biscuit_chain)
@@ -3080,7 +3099,8 @@ static void render_period(struct source_bus *sources,
 		 * protection, then the +3 dB trim and final PCM safety limiter. */
 #ifdef LIBREECHO_TARGET_LIDAR
 		if (speaker_profile.lidar_chain) {
-			float y = lidar_dsp_process_f(&lidar_storage, (float)mixed);
+			float y = lidar_dsp_process_f(&lidar_storage,
+				lidar_owner_stage(speaker, (float)mixed));
 
 			if (y > 32767.0f)
 				y = 32767.0f;

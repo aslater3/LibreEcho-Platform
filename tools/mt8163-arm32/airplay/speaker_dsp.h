@@ -482,11 +482,9 @@ static inline float speaker_dsp_equalize(struct speaker_dsp *dsp, int32_t sample
 	return speaker_dsp_equalize_f(dsp, (float)sample);
 }
 
-/* The bus MBCL sees: equaliser, owner equaliser, then the owner boost. */
-static inline float speaker_dsp_bus_f(struct speaker_dsp *dsp, float sample)
+/* The owner boost, ramping toward its target after a live change. */
+static inline float speaker_dsp_boost_f(struct speaker_dsp *dsp, float x)
 {
-	float x = speaker_dsp_equalize_f(dsp, sample);
-
 	if (dsp->boost_ramp > 0) {
 		dsp->boost_gain += (dsp->boost_target - dsp->boost_gain) /
 			(float)dsp->boost_ramp;
@@ -496,6 +494,28 @@ static inline float speaker_dsp_bus_f(struct speaker_dsp *dsp, float sample)
 	if (dsp->boost_gain != 1.0f)
 		x *= dsp->boost_gain;
 	return x;
+}
+
+/* The bus MBCL sees: equaliser, owner equaliser, then the owner boost. */
+static inline float speaker_dsp_bus_f(struct speaker_dsp *dsp, float sample)
+{
+	return speaker_dsp_boost_f(dsp, speaker_dsp_equalize_f(dsp, sample));
+}
+
+/* 1 while the owner stages change the sound: a band is on, a crossfade or a
+ * boost ramp is running, or the boost is not 0 dB. */
+static inline int speaker_dsp_owner_active(const struct speaker_dsp *dsp)
+{
+	return dsp->owner.on || dsp->owner.fade > 0 || dsp->boost_ramp > 0 ||
+	       dsp->boost_gain != 1.0f;
+}
+
+/* The owner stages alone (owner equaliser, then boost), for a chain with its
+ * own speaker equaliser and protection (Lidar: lidar_dsp.h runs after it).
+ * Neither the volume ladder nor MBCL runs here. */
+static inline float speaker_dsp_owner_bus_f(struct speaker_dsp *dsp, float sample)
+{
+	return speaker_dsp_boost_f(dsp, speaker_dsp_owner_process(&dsp->owner, sample));
 }
 
 /* Stock-like multiband protection acts once on the mixed programme, before
