@@ -277,7 +277,25 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
             self.assertIn('status=reboot-pending\n', (self.control / 'check-status').read_text())
             self.assertFalse(fixture.publishes.exists())
             (fixture.root / 'run/libreecho/fetch.lock').rmdir()
-            # The normal worker can retry once the concurrent writer releases.
+            # After retirement, the background proof must not take the
+            # generation lock while committed activation is still running.
+            marker = self.root / 'activation-done'
+            env['OTA_ACTIVATION_DONE'] = str(marker)
+            fixture.shim.write_text(fixture.shim.read_text().replace(
+                'sleep) exit 0 ;;', 'sleep) exec /bin/busybox sleep "$2" ;;'))
+            with subprocess.Popen(['/bin/busybox', 'sh', str(fixture.harness)],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as worker:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        worker.wait(timeout=1.5)
+                    self.assertFalse(fixture.publishes.exists())
+                finally:
+                    marker.touch()
+                    out, err = worker.communicate(timeout=20)
+                self.assertEqual(worker.returncode, 0, out + err)
+            self.assertIn('state=rolled-back\n', (self.control / 'state').read_text())
+            # A later retry remains idempotent.
             retry = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
                                    env=env, capture_output=True, text=True, timeout=20)
             self.assertEqual(retry.returncode, 0, retry.stderr)
