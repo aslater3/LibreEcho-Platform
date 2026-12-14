@@ -70,8 +70,9 @@ def check_lidar_chain(text: str) -> None:
     """Lidar renders mono through lidar_dsp.h into the AIC32x4 PCM."""
     for fragment in (
         '#include "lidar_dsp.h"',
-        "y = lidar_dsp_process_f(&lidar_storage, wide);",
-        "float y = lidar_dsp_process_f(&lidar_storage, (float)mixed);",
+        "y = lidar_dsp_process_f(&lidar_storage,\n\t\t\t\t\tlidar_owner_stage(speaker, wide));",
+        "float y = lidar_dsp_process_f(&lidar_storage,\n\t\t\t\tlidar_owner_stage(speaker, (float)mixed));",
+        "static inline float lidar_owner_stage(struct speaker_dsp *speaker, float x)",
         "lidar_dsp_init(&lidar_storage,",
         'set_enum_control(mixer, "Output Route", "Speaker")',
         'set_enum_control(mixer, "Output Route", "Line Out")',
@@ -197,6 +198,53 @@ def check_lidar_master_curve() -> None:
         assert(power > 0.0 && power >= last_power * 0.999);
         last_power = power;
     }
+    /* The owner equaliser and boost (tone.conf, boost.conf) reach the Lidar
+     * speaker through lidar_owner_stage, ahead of lidar_dsp.  Flat settings
+     * leave the stock chain bit-identical. */
+    {
+        static struct speaker_dsp owner;
+        static struct lidar_dsp plain, shaped;
+        const float hz[3] = { 50.0f, 1000.0f, 10000.0f };
+        double level[3][3];
+        int setting, k, n;
+
+        speaker_dsp_init(&owner, 60);
+        lidar_dsp_init(&plain, 60);
+        lidar_dsp_init(&shaped, 60);
+        for (n = 0; n < 4800; ++n) {
+            float x = 16.0f * sinf(0.05f * n);
+            assert(lidar_dsp_process_f(&plain, x) ==
+                   lidar_dsp_process_f(&shaped, lidar_owner_stage(&owner, x)));
+        }
+        /* 0: flat, 1: bass +6 dB and treble -6 dB, 2: boost +6 dB. */
+        for (setting = 0; setting < 3; ++setting) {
+            for (k = 0; k < 3; ++k) {
+                double power = 0.0;
+
+                speaker_dsp_init(&owner, 60);
+                if (setting == 1)
+                    speaker_dsp_set_tone(&owner, 6.0f, 0.0f, 0.0f, -6.0f);
+                if (setting == 2)
+                    speaker_dsp_set_boost(&owner, 6.0f);
+                lidar_dsp_init(&shaped, 60);
+                for (n = 0; n < 48000; ++n) {
+                    float x = 16.0f * sinf(6.28318530718f * hz[k] * n / 48000.0f);
+                    float y = lidar_dsp_process_f(&shaped,
+                        lidar_owner_stage(&owner, x));
+
+                    if (n >= 24000)
+                        power += (double)y * y;
+                }
+                assert(power > 0.0);
+                level[setting][k] = 10.0 * log10(power);
+            }
+        }
+        assert(level[1][0] - level[0][0] > 4.0);
+        assert(level[1][2] - level[0][2] < -4.0);
+        assert(fabs(level[1][1] - level[0][1]) < 2.0);
+        for (k = 0; k < 3; ++k)
+            assert(fabs(level[2][k] - level[0][k] - 6.0) < 1.0);
+    }
     speaker_profile.lidar_chain = 0;
     assert(logical_master_raw(100) == 103);
 """
@@ -222,6 +270,7 @@ def check_lidar_master_curve() -> None:
             check=True, timeout=60, env=fixture_env)
         subprocess.run([str(binary)], check=True, timeout=30, env=fixture_env)
     print("audio_engine_lidar: master curve tops at -3 dB for Lidar PASS")
+    print("audio_engine_lidar: owner equaliser and boost reach the Lidar speaker PASS")
 
 
 LIDAR_DSP = AIRPLAY / "lidar_dsp.h"
