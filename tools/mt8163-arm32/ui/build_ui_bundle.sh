@@ -39,7 +39,7 @@ MUSL_CC=${LIBREECHO_UI_MUSL_CC:-$MUSL_NATIVE_ROOT/usr/bin/armv7-alpine-linux-mus
 MUSL_NATIVE_LIB=${LIBREECHO_UI_MUSL_NATIVE_LIB:-$MUSL_NATIVE_ROOT/usr/lib}
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 VERIFY_TLS=$SCRIPT_DIR/verify_ui_tls.sh
-TLS_BINARIES=(libreecho-web libreecho-radiod)
+TLS_BINARIES=(libreecho-web libreecho-radiod libreecho-lived)
 OPUS_LOCK=$SCRIPT_DIR/opus/SOURCE.lock
 # The decoder entry points libreecho-radiod actually calls
 # (src/adapter/radio_opus.c): op_open_callbacks / op_read_stereo / op_free.
@@ -465,7 +465,7 @@ for binary in \
     libreecho-timerd libreecho-watchdogd \
     libreecho-audiod libreecho-micd libreecho-ledd libreecho-buttond \
     libreecho-radiod libreecho-btd \
-    libreecho-airplayd libreecho-esphomed libreecho-mdnsd
+    libreecho-airplayd libreecho-esphomed libreecho-lived libreecho-mdnsd
 do
     path="$UI_SOURCE/build/$binary"
     [[ -f "$path" && ! -L "$path" ]] || {
@@ -517,7 +517,7 @@ for binary in \
     libreecho-timerd libreecho-watchdogd \
     libreecho-audiod libreecho-micd libreecho-ledd libreecho-buttond \
     libreecho-radiod libreecho-btd \
-    libreecho-airplayd libreecho-esphomed \
+    libreecho-airplayd libreecho-esphomed libreecho-lived \
     libreecho-sttd-wyoming libreecho-ttsd-wyoming libreecho-mdnsd
 do
     install -m 0755 "$UI_SOURCE/build/$binary" "$OUTPUT/sbin/$binary"
@@ -537,7 +537,7 @@ for script in \
     libreecho-buttond.init libreecho-radiod.init libreecho-btd.init \
     libreecho-airplayd.init libreecho-ttsd.init \
     libreecho-waked.init libreecho-sttd.init libreecho-agentd.init \
-    libreecho-esphomed.init
+    libreecho-esphomed.init libreecho-lived.init
 do
     install -m 0755 "$UI_SOURCE/init/$script" "$OUTPUT/etc/init.d/$script"
 done
@@ -546,6 +546,17 @@ done
 python3 "$SCRIPT_DIR/ota_v3_health.py" --verify-init "$OUTPUT/etc/init.d"
 
 cp -R "$UI_SOURCE/web/." "$OUTPUT/share/libreecho/web/"
+# The Lidar's own pages (the Smart Home Hub) and API paths live in the UI's
+# target overlay, which web/ alone does not carry: without this the image
+# serves the empty web/js/target.js stub.  Radar and biscuit have no overlay
+# and keep their exact bundle.
+if [[ "$UI_TARGET" == lidar ]]; then
+    [[ -f "$UI_SOURCE/src/adapter/targets/lidar/web/js/target.js" ]] || {
+        echo "ERROR: the Lidar UI source has no target pages (src/adapter/targets/lidar/web/js/target.js)" >&2
+        exit 1
+    }
+    bash "$SCRIPT_DIR/apply_target_web.sh" "$UI_SOURCE" "$UI_TARGET" "$OUTPUT/share/libreecho/web"
+fi
 install -m 0600 "$UI_SOURCE/config/defaults.json" \
     "$OUTPUT/etc/libreecho/web-config.json"
 install -m 0644 "$UI_SOURCE/config/airplay2.conf" \
