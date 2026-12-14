@@ -1446,6 +1446,55 @@ def validate_target_identity_parsers(entries: dict[str, Entry]) -> None:
         fail("\n".join(errors))
 
 
+def validate_wakeword_backends(wakeword: object, files: object) -> None:
+    """Independently require complete dual model/license closure when advertised."""
+    if not isinstance(wakeword, dict) or not isinstance(files, dict):
+        fail("dual wakeword manifest is malformed")
+        return
+    old = "usr/local/share/libreecho/openwakeword/"
+    new = "usr/local/share/libreecho/wakeword/"
+    modern = any(isinstance(path, str) and path.startswith(new) for path in files)
+    if modern and any(isinstance(path, str) and path.startswith(old) for path in files):
+        fail("mixed wakeword model layouts")
+    oww_root = new + "openwakeword/" if modern else old
+    for path in (
+        "usr/local/sbin/libreecho-waked",
+        *[oww_root + name for name in (
+            "melspectrogram.onnx", "embedding_model.onnx", "alexa_v0.1.onnx")],
+        *["usr/local/share/licenses/libreecho-openwakeword/" + name for name in (
+            "MODEL-LICENSE.txt", "CC-BY-NC-SA-4.0.txt", "runtime/RUNTIME-NOTICES.txt",
+            "runtime/ONNX-Runtime-MIT.txt", "runtime/SpeexDSP-COPYING.txt")],
+    ):
+        if path not in files:
+            fail(f"external wakeword payload member missing: {path}")
+    micro_root = new + "microwakeword/" if modern else old + "microwakeword/"
+    micro_license = "usr/local/share/licenses/libreecho-microwakeword/"
+    has_micro = modern or any(
+        isinstance(path, str) and path.startswith((micro_root, micro_license))
+        for path in files)
+    advertised = "engines" in wakeword or "model_licenses" in wakeword
+    if not has_micro and not advertised:
+        return  # Existing ExecuTorch-only images retain their contract.
+    if (not has_micro or wakeword.get("engines") != [
+            "openwakeword-executorch", "microwakeword-tflm"] or
+            wakeword.get("model_licenses") != {
+                "openwakeword-executorch": "CC-BY-NC-SA-4.0",
+                "microwakeword-tflm": "Apache-2.0",
+            }):
+        fail("dual wakeword backend/license manifest is incomplete or mismatched")
+    required = [
+        micro_root + f"{name}/{name}.{extension}"
+        for name in ("alexa", "vad") for extension in ("json", "tflite")
+    ] + [micro_license + name for name in (
+        "LICENSE.txt", "NOTICE.txt", "runtime/TFLM-LICENSE.txt",
+        "runtime/flatbuffers-LICENSE.txt", "runtime/kissfft-COPYING.txt",
+        "runtime/eyalroz-printf-LICENSE.txt",
+    )]
+    for path in required:
+        if path not in files:
+            fail(f"dual wakeword payload member missing: {path}")
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        schema_version: int,
                        expected_image_profile: str,
@@ -1715,19 +1764,6 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
         files = payload.get("files")
         if not isinstance(files, dict) or not files:
             fail("external wakeword payload file manifest is missing")
-        for required in (
-            "usr/local/sbin/libreecho-waked",
-            "usr/local/share/libreecho/openwakeword/melspectrogram.onnx",
-            "usr/local/share/libreecho/openwakeword/embedding_model.onnx",
-            "usr/local/share/libreecho/openwakeword/alexa_v0.1.onnx",
-            "usr/local/share/licenses/libreecho-openwakeword/MODEL-LICENSE.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/CC-BY-NC-SA-4.0.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/RUNTIME-NOTICES.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/ONNX-Runtime-MIT.txt",
-            "usr/local/share/licenses/libreecho-openwakeword/runtime/SpeexDSP-COPYING.txt",
-        ):
-            if required not in files:
-                fail(f"external wakeword payload member missing: {required}")
         for relative, record in files.items():
             if (not isinstance(relative, str) or not relative or
                     relative.startswith("/") or "//" in relative or
@@ -1738,6 +1774,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                     "external wakeword payload contains an unsafe file "
                     f"record: {relative!r}"
                 )
+        validate_wakeword_backends(wakeword, files)
         if "usr/local/sbin/libreecho-waked" in entries:
             fail("external wakeword daemon leaked into the boot ramdisk")
     elif wakeword.get("enabled"):

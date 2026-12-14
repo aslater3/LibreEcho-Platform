@@ -792,7 +792,38 @@ class RadarTreeDiffTests(unittest.TestCase):
                            'format_boot_image_id_footer': 'd6761c9083bfe6536e36e6b02613af3da0a187602751443642b6caaba922c46f'}
             for name, digest in v3_reviewed.items():
                 self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)
-            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools', 'add_ui_bundle'} - v3_reviewed.keys():
+            # Dual wakeword packaging is intentionally additive. Pin the new
+            # function and prove legacy payload metadata remains byte-for-byte
+            # equivalent to the baseline before exempting its source text.
+            wakeword_reviewed = {
+                'add_wakeword_external_payload': 'da2083cc9ae2d0dfeca2c2bc652f65d237e3d02ae5b883c5d012f11e7d292350'}
+            for name, digest in wakeword_reviewed.items():
+                candidate_source = new_functions[name]
+                assert candidate_source is not None
+                self.assertEqual(hashlib.sha256(candidate_source.encode()).hexdigest(), digest, name)
+            legacy_wake_source = old_functions['add_wakeword_external_payload']
+            assert legacy_wake_source is not None
+            wake_tree = ast.parse(legacy_wake_source)
+            required = next(ast.literal_eval(node.value)
+                            for node in ast.walk(wake_tree)
+                            if isinstance(node, ast.Assign) and any(
+                                isinstance(target, ast.Name) and target.id == 'required_files'
+                                for target in node.targets))
+            wake_payload = root / 'wakeword.squashfs'
+            wake_payload.write_bytes(b'legacy wakeword parity fixture')
+            wake_manifest = root / 'wakeword.json'
+            wake_manifest.write_text(json.dumps({
+                'schema_version': 1, 'feature_id': 'wakeword', 'format': 'squashfs-lz4',
+                'payload': {'filename': wake_payload.name,
+                            'sha256': hashlib.sha256(wake_payload.read_bytes()).hexdigest(),
+                            'size': wake_payload.stat().st_size},
+                'files': {path: {'sha256': 'a' * 64} for path in required},
+            }))
+            previous_wake, current_wake = {}, {}
+            old.add_wakeword_external_payload(wake_payload, wake_manifest, previous_wake)
+            image.add_wakeword_external_payload(wake_payload, wake_manifest, current_wake)
+            self.assertEqual(previous_wake, current_wake)
+            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools', 'add_ui_bundle'} - v3_reviewed.keys() - wakeword_reviewed.keys():
                 expected = esphome_functions[name] if name in esphome_changed else old_functions[name]
                 self.assertEqual(expected, new_functions[name], name)
             summary = {'base': self.BASE, 'evidence_class': 'unit_staging_not_ARM_image',

@@ -7,8 +7,12 @@ Exact source commits and build commands are recorded in release provenance.
 
 - sherpa-onnx — Apache-2.0
   https://github.com/k2-fsa/sherpa-onnx
-- ONNX Runtime — MIT
+- ONNX Runtime — MIT (speech-to-text and text-to-speech)
   https://github.com/microsoft/onnxruntime
+- ExecuTorch, XNNPACK — BSD-3-Clause; pthreadpool, cpuinfo — BSD-2-Clause;
+  FP16, FXdiv — MIT; FlatCC runtime — Apache-2.0
+  (wake word; full texts in ExecuTorch-runtime-licenses.txt)
+  https://github.com/pytorch/executorch
 - SpeexDSP 1.2.1 — BSD-3-Clause
   https://gitlab.xiph.org/xiph/speexdsp
 - GNU C Library runtime — LGPL-2.1-or-later

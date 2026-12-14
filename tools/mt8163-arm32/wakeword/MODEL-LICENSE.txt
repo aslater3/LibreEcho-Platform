@@ -9,6 +9,12 @@ were obtained from dscripka/openWakeWord v0.5.1:
 Exact reviewed model SHA-256 values are enforced by package_feature.sh and
 recorded in the payload manifest.
 
+Modification notice: libreecho-waked contains the melspectrogram and
+embedding_model weights converted, without retraining or other change, to
+ExecuTorch programs (melspectrogram.pte, embedding.pte) by LibreEcho's
+tools/wakeword/export_executorch.py. The conversion applies the same license
+as the source models, and the unconverted ONNX files are shipped alongside.
+
 The openWakeWord project distributes these bundled pretrained model files under
 Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
 (CC BY-NC-SA 4.0). The model files remain under that license. LibreEcho's
