@@ -79,8 +79,9 @@
 #define OUTPUT_DRAIN_SLICE_US 5000U
 /*
  * Silent lead-in queued ahead of the first period when an output starts for
- * local audio (a cue from idle).  The DMA starts with the first write, but the
- * DAC mute is released only after the codec verify and the unmute ioctl, and
+ * local audio (a cue from idle).  DMA must wait for both the lead and the first
+ * programme period: codec verify and unmute ioctls can outlast the lead alone.
+ * The DAC mute is released before that first programme write, and
  * the loop then spends about 35 ms (visualizer, FIFO tick) before it can queue
  * a cue's sub-period remainder.  A cue of one period plus a short tail lost
  * its last ~15 ms because that remainder reached a ring that had already run
@@ -3174,6 +3175,7 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		unsigned int first_activity;
 		uint64_t start_began_ns = 0;
 		int ready;
+		int lead_wanted;
 		int poll_timeout = 20; /* service resets even when all buses are idle */
 
 		/* Idle snapshot, taken before the wait: its FIFO counter and queue
@@ -3241,6 +3243,16 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		}
 		SENDSPIN_TRACE("s-armed");
 		airplay_delay_publish(NULL, sources);
+		/* Do not start a local stream on the short silent lead alone.
+		 * Mixer verification/unmute can take longer than its 21 ms and
+		 * underrun before the first speech write (PCM_NORESTART returns
+		 * EPIPE, possibly with an empty TinyALSA error string).  Keep ALSA
+		 * PREPARED until both writes are queued.  3072 frames fit both the
+		 * S32 SRAM ring and the S16 fallback.  Network timing paths retain
+		 * their original first-write start and have no silent lead. */
+		lead_wanted = cue_lead_wanted(sources, root);
+		config.start_threshold = lead_wanted
+			? OUTPUT_CUE_LEAD_FRAMES + PERIOD_SIZE : 1U;
 		pcm = open_output_pcm(card, device, &config);
 		if (!pcm || !pcm_is_ready(pcm)) {
 			fprintf(stderr, "audio-engine: PCM %u,%u unavailable: %s\n",
@@ -3306,9 +3318,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 				int started = 0;
 				int unmuted = 0;
 
-				if (cue_lead_wanted(sources, root)) {
-					/* Silence runs the DMA while the codec is verified
-					 * and the DAC unmuted; the cue follows, whole. */
+				if (lead_wanted) {
+					/* Prime without draining while the codec is verified
+					 * and the DAC unmuted; the cue starts DMA, whole. */
 					lead_used = 1;
 					if (pcm_writei(pcm, output_lead_silence,
 						       OUTPUT_CUE_LEAD_FRAMES) !=
