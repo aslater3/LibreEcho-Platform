@@ -1427,6 +1427,11 @@ struct pcm {
     int ready;
     int wide;       /* opened S32_LE: writes carry int32 (24-bit) frames */
     int rejected;   /* S32_LE refused at hw_params: never a usable stream */
+    unsigned int start_threshold;
+    unsigned int startup_queued;
+    unsigned int startup_writes;
+    int startup_running;
+    int startup_xrun;
     int rt_started;            /* LE_FAKE_PCM_REALTIME drain clock */
     int rt_any_write;          /* a write has started the drain */
     int rt_dry_checked;        /* underrun already evaluated for this write */
@@ -1470,6 +1475,12 @@ static int g_fail_prepare;
 static int g_no_timing_buffer;   /* opened PCM reports a 0-frame buffer */
 static int g_hts_fail;           /* pcm_get_htimestamp() fails persistently */
 static int g_wide_ok;            /* fake kernel accepts S32_LE playback */
+/* Deterministic local-start model: 1 = S16 fallback, 2 = S32.  At unmute,
+ * advance a running ring past the 1024-frame lead (25 ms at 48 kHz).
+ * Prepared rings do not drain.  This isolates the startup race from host
+ * scheduler timing and preserves PCM_NORESTART's real EPIPE behavior. */
+static int g_local_start_model;
+static struct pcm *g_local_start_pcm;
 
 /* Fault injection for one period: armed by the parent through the ctl pipe. */
 static int g_arm_fail;
@@ -1547,6 +1558,8 @@ struct pcm *pcm_open(unsigned int card, unsigned int device, unsigned int flags,
                              ? 0u
                              : config->period_size * config->period_count;
     pcm->ready = 1;
+    pcm->start_threshold = config->start_threshold;
+    g_local_start_pcm = pcm;
     g_paced_pcm_open = 1;
     logev(T_PCM_OPEN, flags, config->channels, config->rate,
           (int32_t)(config->period_size | (config->period_count << 16)));
@@ -1768,6 +1781,24 @@ int pcm_writei(struct pcm *pcm, const void *data, unsigned int frame_count)
     poll_ctl();
     g_write_calls += 1;
 
+    if (g_local_start_model) {
+        pcm->startup_writes += 1u;
+        if (pcm->startup_xrun) {
+            errno = EPIPE;
+            return -1;
+        }
+        pcm->startup_queued += frame_count;
+        if (pcm->startup_queued >= pcm->start_threshold &&
+            pcm->start_threshold <= pcm->buffer_frames)
+            pcm->startup_running = 1;
+        /* A threshold beyond the ring, or one that never starts playback,
+         * must not turn accepted-but-unplayed PCM into a passing fixture. */
+        if (pcm->startup_writes == 2u && !pcm->startup_running) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+
     if (g_arm_fail && g_fail_state == 0) {
         accepted = g_partial < frame_count ? g_partial : frame_count;
         g_fail_state = 1;
@@ -1918,6 +1949,10 @@ int mixer_ctl_set_enum_by_string(struct mixer_ctl *ctl, const char *value)
     if (strcmp(value, "On") == 0) code = 1u;
     else if (strcmp(value, "Off") == 0) code = 0u;
     else if (strcmp(value, "Stereo") == 0) code = 2u;
+    if (g_local_start_model && idx == C_MUTE && code == 0u &&
+        g_local_start_pcm && g_local_start_pcm->startup_running &&
+        g_local_start_pcm->startup_queued <= 1200u)
+        g_local_start_pcm->startup_xrun = 1;
     logev(T_MIX_ENUM, (uint32_t)idx, code, 0u, 0);
     if (g_enum_off_fail && idx == C_MUTE && code == 0u)
         return -1;
@@ -1987,7 +2022,7 @@ static void child_main(const char *root, int scen, int ev_w, int ctl_r)
     g_no_timing_buffer = 0;
     g_hts_fail = 0;
     g_wide_ok = (scen == SCEN_WIDE_FINISH || scen == SCEN_WIDE_EPIPE ||
-                 scen == SCEN_RTSTART);
+                 scen == SCEN_RTSTART || g_local_start_model == 2);
     g_rt_underruns = 0u;
     g_slow_unmute_pending = (scen == SCEN_RTSTART);
     if (scen == SCEN_MIXFAIL)
@@ -3106,7 +3141,7 @@ static void scen_media(const char *base)
  * producer's sub-period remainder must be padded, rendered and written
  * before the session's DAC mute; it used to be discarded at teardown, which
  * cut the end of every short cue. */
-static void scen_media_tail(const char *base)
+static void local_tail(const char *base, const char *name, const char *bus)
 {
     char root[600];
     pid_t pid;
@@ -3116,7 +3151,7 @@ static void scen_media_tail(const char *base)
     int full, tail, mute;
     uint32_t k;
 
-    make_root(base, "mediatail", root, sizeof(root));
+    make_root(base, name, root, sizeof(root));
     for (i = 0; i < (int)(PERIOD_SIZE * LE_AUDIO_SINK_OUTPUT_CHANNELS); ++i) {
         unsigned int frame =
             (unsigned int)i / LE_AUDIO_SINK_OUTPUT_CHANNELS;
@@ -3129,17 +3164,35 @@ static void scen_media_tail(const char *base)
         check(0, "mediatail: spawn failed");
         return;
     }
-    check(write_fifo_period(root, "media.pcm", pattern, PERIOD_SIZE) == 0 &&
-          write_fifo_period(root, "media.pcm", pattern, tail_frames) == 0,
+    check(write_fifo_period(root, bus, pattern, PERIOD_SIZE) == 0 &&
+          write_fifo_period(root, bus, pattern, tail_frames) == 0,
           "mediatail: media.pcm writes failed");
     check(wait_event(ev, 'C', 8000) == 0,
           "mediatail: PCM was not closed after the short cue");
+    if (g_local_start_model) {
+        /* A sentence-generation gap returns to idle.  The next sentence
+         * must reopen and prime successfully in the same engine process. */
+        check(write_fifo_period(root, bus, pattern, PERIOD_SIZE) == 0 &&
+              write_fifo_period(root, bus, pattern, tail_frames) == 0,
+              "speech-start: second sentence writes failed");
+        check(wait_event(ev, 'C', 8000) == 0,
+              "speech-start: second sentence did not close");
+    }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "mediatail: engine log missing");
-    check(count_tag(T_PCM_OPEN) == 1 && count_tag(T_PCM_CLOSE) == 1,
+    check(count_tag(T_PCM_OPEN) == (g_local_start_model ? 2 : 1) &&
+          count_tag(T_PCM_CLOSE) == (g_local_start_model ? 2 : 1),
           "mediatail: PCM did not open/close once");
+    if (g_local_start_model)
+        check(count_tag(T_PCM_WIDE_OPEN) == (g_local_start_model == 2 ? 2 : 0),
+              "speech-start: expected PCM sample format was not exercised");
     full = index_programme_write(0);
     tail = index_programme_write(1);
+    if (g_local_start_model)
+        check(index_programme_write(2) > tail &&
+              index_programme_write(3) > index_programme_write(2) &&
+              index_programme_write(4) < 0,
+              "speech-start: both sentences and their tails must play exactly once");
     check(full >= 0, "mediatail: the whole period was not written");
     check(tail > full,
           "mediatail: the sub-period remainder was discarded, not written");
@@ -3157,7 +3210,7 @@ static void scen_media_tail(const char *base)
     check(mute > tail && tail > full,
           "mediatail: the DAC was muted before the cue's tail was written");
     /* A cue from idle must not start into the muted DAC: the silent lead-in
-     * runs the DMA while the codec is verified and the DAC unmuted, so the
+     * is queued while the codec is verified and the DAC unmuted, so the
      * unmute lands before the cue's first sample (and the ring has runway for
      * the sub-period remainder queued after the start stall). */
     {
@@ -3176,6 +3229,25 @@ static void scen_media_tail(const char *base)
         check(unmute > lead && unmute < full,
               "mediatail: the DAC was not unmuted before the cue's first programme period");
     }
+}
+
+static void scen_media_tail(const char *base)
+{
+    local_tail(base, "mediatail", "media.pcm");
+}
+
+static void scen_speech_start_s16(const char *base)
+{
+    g_local_start_model = 1;
+    local_tail(base, "speech-start-s16", "announcement.pcm");
+    g_local_start_model = 0;
+}
+
+static void scen_speech_start_s32(const char *base)
+{
+    g_local_start_model = 2;
+    local_tail(base, "speech-start-s32", "announcement.pcm");
+    g_local_start_model = 0;
 }
 
 /* Scenario 9: the PCM cannot be opened at all.  The loop must attempt the
@@ -3860,6 +3932,8 @@ static const struct loop_scenario g_loop_scenarios[] = {
     { "media", scen_media },
     { "sendspinmedia", scen_sendspin_media },
     { "mediatail", scen_media_tail },
+    { "speech-start-s16", scen_speech_start_s16 },
+    { "speech-start-s32", scen_speech_start_s32 },
     { "pcmfail", scen_pcmfail },
     { "notiming", scen_notiming },
     { "notiminglegacy", scen_notiming_legacy },
