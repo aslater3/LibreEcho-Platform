@@ -916,11 +916,26 @@ def add_target_identity(stage: Path, manifest: dict[str, object],
             overlay["default.prop"] = {"sha256": sha256(data), "size": len(data), "mode": "0644"}
 
 
+def add_voice_front_end(stage: Path, manifest: dict[str, object],
+                        target: str, channel: str) -> None:
+    profile = os.environ.get("LIBREECHO_VOICE_FRONT_END", "off")
+    if profile == "off":
+        return
+    if (profile, target, channel) != ("radar-v1", "radar_puffin", "dev"):
+        raise ValueError("unsupported voice front-end profile, target or channel")
+    marker = stage / "etc/libreecho/voice-front-end"
+    with marker.open("xb") as out:
+        out.write(b"radar-v1\n")
+    marker.chmod(0o644)
+    manifest["voice_front_end"] = profile
+
+
 def add_ota_tools(stage: Path, bootctl: Path, verifier: Path, public_key: Path,
                   image_profile: str, service_profile: str, feature_policy: str,
                   update_channel: str, manifest: dict[str, object],
                   target: str = "radar_puffin", descriptor_sha256: str | None = None) -> None:
     add_target_identity(stage, manifest, target, descriptor_sha256)
+    add_voice_front_end(stage, manifest, target, update_channel)
     sources = (
         ("bootctl", bootctl, "usr/local/sbin/libreecho-bootctl",
          "/lib/ld-musl-armhf.so.1", ("libc.musl-armv7.so.1",), True),
