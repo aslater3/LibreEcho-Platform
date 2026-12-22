@@ -3,6 +3,7 @@
 
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -101,6 +102,8 @@ def main() -> None:
     print("audio_engine_contract: speaker tuning runs before the trim/limiter PASS")
     print("audio_engine_contract: no vendor coefficient table embedded PASS")
     print("audio_engine_contract: per-target audio profile drives chain/codec/gain, Radar unchanged PASS")
+    subprocess.run([sys.executable, str(SOURCE.with_name("test_dante_rx.py"))],
+                   check=True, timeout=60)
 
 
 def extract(text: str, signature: str) -> str:

@@ -100,7 +100,7 @@
  * ring 21 ms of runway and has the DAC unmuted before the cue's first sample.
  */
 #define OUTPUT_CUE_LEAD_FRAMES 1024U
-#define SOURCE_COUNT 5U
+#define SOURCE_COUNT 6U
 #define SOURCE_IDLE_PERIODS 8U
 #define AIRPLAY_ACK_GRACE_READS 24U
 #define MEDIA_DUCK_Q15 8231
@@ -681,8 +681,15 @@ enum source_role {
 	SOURCE_SYSTEM,
 	SOURCE_ANNOUNCEMENT,
 	SOURCE_ALARM,
-	SOURCE_AIRPLAY
+	SOURCE_AIRPLAY,
+	SOURCE_DANTE
 };
+
+static int music_source(unsigned int source)
+{
+	return source == SOURCE_MEDIA || source == SOURCE_AIRPLAY ||
+	       source == SOURCE_DANTE;
+}
 
 /* Identity of the AirPlay session marker.  A replaced marker is a new session
  * even when ext4 hands the freed inode back within the same timestamp tick, so
@@ -1176,7 +1183,7 @@ static void music_analysis_period(const struct source_bus *sources,
 				  size_t sendspin_frames, int16_t *analysis)
 {
 	static const unsigned int music_sources[] = {
-		SOURCE_MEDIA, SOURCE_AIRPLAY
+		SOURCE_MEDIA, SOURCE_AIRPLAY, SOURCE_DANTE
 	};
 	size_t sample;
 	unsigned int i;
@@ -1227,6 +1234,7 @@ static void process_music_visualizer(struct music_visualizer *visualizer,
 	if (higher_priority_active(sources) ||
 	    (sources[SOURCE_MEDIA].received == 0 &&
 	     sources[SOURCE_AIRPLAY].received == 0 &&
+	     sources[SOURCE_DANTE].received == 0 &&
 	     sendspin_frames == 0 && !sendspin_media_active())) {
 		stop_music_visualizer(visualizer);
 		return;
@@ -1286,6 +1294,7 @@ static unsigned int source_activity_mask(const struct source_bus *sources)
 	unsigned int mask = 0;
 
 	if (sources[SOURCE_MEDIA].idle_periods > 0 ||
+	    sources[SOURCE_DANTE].idle_periods > 0 ||
 	    (sources[SOURCE_AIRPLAY].idle_periods > 0 &&
 	     !sources[SOURCE_AIRPLAY].airplay_volume_missing) ||
 	    sendspin_media_active())
@@ -1593,7 +1602,8 @@ static int reply_bus(unsigned int source)
 static int setup_sources(struct source_bus *sources, const char *root)
 {
 	static const char *const names[SOURCE_COUNT] = {
-		"media", "system", "announcement", "alarm", "airplay-media"
+		"media", "system", "announcement", "alarm", "airplay-media",
+		"dante-media"
 	};
 	unsigned int i;
 	const size_t period_bytes = PERIOD_SIZE * INPUT_CHANNELS * sizeof(int16_t);
@@ -2109,6 +2119,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 	ap->airplay_volume_missing = airplay && !ap->airplay_admitted;
 	ap->gain_q15 = ap->airplay_last_gain;
 	sources[SOURCE_MEDIA].gain_q15 = read_media_gain(root);
+	sources[SOURCE_DANTE].gain_q15 = sources[SOURCE_MEDIA].gain_q15;
 	apply_reply_volume(root);
 	apply_duck_settings(root);
 	return received_any;
@@ -2194,7 +2205,8 @@ static unsigned int ready_activity_mask(const struct source_bus *sources)
 {
 	unsigned int mask = 0;
 
-	if (source_period_ready(&sources[SOURCE_MEDIA]))
+	if (source_period_ready(&sources[SOURCE_MEDIA]) ||
+	    source_period_ready(&sources[SOURCE_DANTE]))
 		mask |= PLAYBACK_BUS_MEDIA;
 	if (source_period_ready(&sources[SOURCE_AIRPLAY]) &&
 	    !sources[SOURCE_AIRPLAY].airplay_volume_missing)
@@ -2252,7 +2264,8 @@ static float music_avl_period_gain(const struct source_bus *sources)
 		return 1.0f;
 	}
 	if (!media_bus_audible(sources, SOURCE_MEDIA) &&
-	    !media_bus_audible(sources, SOURCE_AIRPLAY))
+	    !media_bus_audible(sources, SOURCE_AIRPLAY) &&
+	    !media_bus_audible(sources, SOURCE_DANTE))
 		return powf(10.0f, music_avl_state.gain_db / 20.0f); /* hold */
 	for (frame = 0; frame < PERIOD_SIZE; ++frame) {
 		int64_t mono = 0;
@@ -2261,7 +2274,7 @@ static float music_avl_period_gain(const struct source_bus *sources)
 		for (source = 0; source < SOURCE_COUNT; ++source) {
 			int32_t sample;
 
-			if ((source != SOURCE_MEDIA && source != SOURCE_AIRPLAY) ||
+			if (!music_source(source) ||
 			    !media_bus_audible(sources, source))
 				continue;
 			sample = ((int32_t)sources[source].samples[frame * INPUT_CHANNELS] +
@@ -2318,11 +2331,11 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
 				frame * INPUT_CHANNELS + 1];
 		mono /= 2;
 		gain = sources[source].gain_q15;
-		if (source == SOURCE_MEDIA || source == SOURCE_AIRPLAY)
+		if (music_source(source))
 			gain = (int32_t)(((int64_t)gain * avl_frame_q15) >> 15);
-		if ((source == SOURCE_MEDIA || source == SOURCE_AIRPLAY) && alarm_active)
+		if (music_source(source) && alarm_active)
 			gain = 0;
-		else if ((source == SOURCE_MEDIA || source == SOURCE_AIRPLAY) &&
+		else if (music_source(source) &&
 			 higher_priority)
 			gain = media_duck_gain(gain);
 		mixed += (int32_t)(((int64_t)mono * gain) >> 15);
@@ -3198,12 +3211,13 @@ static int32_t logical_master_gain(int percent)
 
 static int speaker_volume_percent(const struct source_bus *sources, int master)
 {
-	int media_ready = source_period_ready(&sources[SOURCE_MEDIA]);
+	int media_ready = source_period_ready(&sources[SOURCE_MEDIA]) ||
+		source_period_ready(&sources[SOURCE_DANTE]);
 	int airplay_ready = source_period_ready(&sources[SOURCE_AIRPLAY]) &&
 		!sources[SOURCE_AIRPLAY].airplay_volume_missing;
 	int32_t gain = 0;
 
-	/* Both media buses sum before the shared EQ. A muted producer must not
+	/* Media buses sum before the shared EQ. A muted producer must not
 	 * select the preset for another producer that is actually audible. */
 	if (media_ready)
 		gain = sources[SOURCE_MEDIA].gain_q15;
@@ -3240,7 +3254,8 @@ static int prepare_initial_period(struct source_bus *sources, const char *root,
 		if (sources[SOURCE_AIRPLAY].airplay_volume_missing &&
 		    source_period_ready(&sources[SOURCE_AIRPLAY]) &&
 		    !higher_priority_active(sources) &&
-		    !source_period_ready(&sources[SOURCE_MEDIA]))
+		    !source_period_ready(&sources[SOURCE_MEDIA]) &&
+		    !source_period_ready(&sources[SOURCE_DANTE]))
 			return 2;
 	}
 	puffin_dynamics_init(dynamics);
@@ -3732,7 +3747,8 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		if (sources[SOURCE_AIRPLAY].airplay_volume_missing &&
 		    source_period_ready(&sources[SOURCE_AIRPLAY])) {
 			if (!higher_priority_active(sources) &&
-			    !source_period_ready(&sources[SOURCE_MEDIA])) {
+			    !source_period_ready(&sources[SOURCE_MEDIA]) &&
+			    !source_period_ready(&sources[SOURCE_DANTE])) {
 				/* Defer only AirPlay media.  Do not clear priority buses while
 				 * waiting for the sender's first volume callback. */
 				fprintf(stderr,
