@@ -28,6 +28,10 @@ TOOLS_DIR = Path(__file__).resolve().parent
 # Import them here so the CI suite, which names this module, runs them too.
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+from test_stt_decoder import (  # noqa: E402,F401
+    SttDecoderPolicyTests,
+    SttDecoderRealModelTests,
+)
 from test_reconcile_topology_failure import (  # noqa: E402,F401
     PreserveFailureLogsTests,
     TopologyFailureTests,
