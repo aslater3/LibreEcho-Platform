@@ -65,7 +65,7 @@ WIRELESS_TOOLS_VERSION = "30~pre9"
 WIRELESS_TOOLS_SOURCE_SHA256 = "abd9c5c98abf1fdd11892ac2f8a56737544fe101e1be27c6241a564948f34c63"
 WIRELESS_TOOLS_SOURCE_URL = "https://archive.ubuntu.com/ubuntu/pool/main/w/wireless-tools/wireless-tools_30~pre9.orig.tar.gz"
 
-INIT_SHA256 = "cb812401266a8d49f801ef13db61c6749682f4ef89dcead23f670003be0d5c2f"
+INIT_SHA256 = "900fecf51df82ba9d4bccc309585a8e3050122b52536eecd57e1b319855344bf"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 OVERLAY_FILES = {
     "default.prop": 0o644,
@@ -1446,6 +1446,42 @@ def validate_target_identity_parsers(entries: dict[str, Entry]) -> None:
         fail("\n".join(errors))
 
 
+def validate_stt_payload_files(files) -> None:
+    """Release policy: corrected D0 only; never infer policy from a manifest."""
+    expected_stt_files = {
+        "usr/local/sbin/libreecho-sttd": None,
+        "usr/local/share/libreecho/stt/encoder-epoch-99-avg-1.int8.onnx":
+            "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
+        "usr/local/share/libreecho/stt/decoder-epoch-99-avg-1.int8.onnx":
+            "c03d093958235e695c65ca330f45567cd927ba224df11857f93e996be9cea291",
+        "usr/local/share/libreecho/stt/joiner-epoch-99-avg-1.int8.onnx":
+            "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
+        "usr/local/share/libreecho/stt/tokens.txt":
+            "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+        "usr/local/share/licenses/libreecho-stt-model/MODEL-LICENSE.md":
+            "505f6b0e8a39f066a0794c4fb0b5689533d3bcd9d1dc5e5f47ccffeef1af9877",
+        "usr/local/share/licenses/libreecho-stt-runtime/RUNTIME-NOTICES.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/ONNX-Runtime-MIT.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/sherpa-onnx-Apache-2.0.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/SpeexDSP-COPYING.txt": None,
+    }
+    if not isinstance(files, dict) or not files:
+        fail("external STT payload file manifest is missing")
+    for required, expected_hash in expected_stt_files.items():
+        record = files.get(required)
+        if not isinstance(record, dict):
+            fail(f"external STT payload member missing: {required}")
+        if expected_hash is not None and record.get("sha256") != expected_hash:
+            fail(f"external STT payload member hash changed: {required}")
+    for relative, record in files.items():
+        if (not isinstance(relative, str) or not relative or
+                relative.startswith("/") or "//" in relative or
+                "/../" in f"/{relative}/" or not isinstance(record, dict) or
+                not re.fullmatch(r"[0-9a-f]{64}",
+                                 str(record.get("sha256", "")))):
+            fail(f"external STT payload has unsafe file record: {relative!r}")
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        schema_version: int,
                        expected_image_profile: str,
@@ -1765,38 +1801,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                 payload.get("size") != expected_stt_payload_size):
             fail("external STT payload manifest is incomplete or mismatched")
         files = payload.get("files")
-        expected_stt_files = {
-            "usr/local/sbin/libreecho-sttd": None,
-            "usr/local/share/libreecho/stt/encoder-epoch-99-avg-1.int8.onnx":
-                "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
-            "usr/local/share/libreecho/stt/decoder-epoch-99-avg-1.int8.onnx":
-                "21e2a2acd961b3ac72f55be2f10f1a285e1b0b0ba010d7c0b6eab141411b163c",
-            "usr/local/share/libreecho/stt/joiner-epoch-99-avg-1.int8.onnx":
-                "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
-            "usr/local/share/libreecho/stt/tokens.txt":
-                "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
-            "usr/local/share/licenses/libreecho-stt-model/MODEL-LICENSE.md":
-                "505f6b0e8a39f066a0794c4fb0b5689533d3bcd9d1dc5e5f47ccffeef1af9877",
-            "usr/local/share/licenses/libreecho-stt-runtime/RUNTIME-NOTICES.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/ONNX-Runtime-MIT.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/sherpa-onnx-Apache-2.0.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/SpeexDSP-COPYING.txt": None,
-        }
-        if not isinstance(files, dict) or not files:
-            fail("external STT payload file manifest is missing")
-        for required, expected_hash in expected_stt_files.items():
-            record = files.get(required)
-            if not isinstance(record, dict):
-                fail(f"external STT payload member missing: {required}")
-            if expected_hash is not None and record.get("sha256") != expected_hash:
-                fail(f"external STT payload member hash changed: {required}")
-        for relative, record in files.items():
-            if (not isinstance(relative, str) or not relative or
-                    relative.startswith("/") or "//" in relative or
-                    "/../" in f"/{relative}/" or not isinstance(record, dict) or
-                    not re.fullmatch(r"[0-9a-f]{64}",
-                                     str(record.get("sha256", "")))):
-                fail(f"external STT payload has unsafe file record: {relative!r}")
+        validate_stt_payload_files(files)
         if "usr/local/sbin/libreecho-sttd" in entries:
             fail("external STT daemon leaked into the boot ramdisk")
     elif stt.get("enabled"):
