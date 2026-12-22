@@ -1320,6 +1320,27 @@ def validate_target_identity(entries: dict[str, Entry], manifest: dict[str, obje
         fail("image audio profile manifest mismatch")
 
 
+def validate_voice_front_end(entries: dict[str, Entry], manifest: dict[str, object],
+                             target: str, channel: str) -> None:
+    marker = "etc/libreecho/voice-front-end"
+    if "voice_front_end" not in manifest and marker not in entries:
+        return
+    if (manifest.get("voice_front_end"), target, channel) != ("radar-v1", "radar_puffin", "dev"):
+        fail("unexpected voice front-end profile, target or channel")
+    require_member(entries, marker, sha256(b"radar-v1\n"), 0o644)
+    controls = {
+        "micd": ("LE_MIC_EXPERIMENTAL_BEAM_GROUP",),
+        "waked": ("LE_WAKED_EXPERIMENTAL_REF_EDGE", "LE_WAKED_EXPERIMENTAL_RESIDUAL"),
+        "agentd": ("LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP",),
+        "sttd": ("LE_STT_EXPERIMENTAL_DIGITAL_START",),
+    }
+    for svc, keys in controls.items():
+        script = entries.get(f"etc/init.d/libreecho-{svc}.init")
+        if not script or marker.encode() not in script.data or any(
+                f"export {key}=".encode() not in script.data for key in keys):
+            fail(f"missing front-end controls for {svc}")
+
+
 def validate_stt_payload_files(files) -> None:
     """Release policy: corrected D0 only; never infer policy from a manifest."""
     expected_stt_files = {
@@ -1410,6 +1431,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
     if expected_target is not None:
         validate_target_identity(entries, manifest, expected_target, target_descriptor_sha256)
     target = expected_target or "radar_puffin"
+    validate_voice_front_end(entries, manifest, target, expected_update_channel)
     if manifest.get("image_profile") != expected_image_profile:
         fail("image profile manifest mismatch")
     if manifest.get("service_profile") != expected_service_profile:
