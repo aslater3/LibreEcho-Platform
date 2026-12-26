@@ -15,7 +15,8 @@
 #
 # Output: <output-dir>/libreecho-sendspind and
 # <output-dir>/licenses/libreecho-sendspin/ (each source's license text, the
-# static glibc and GCC runtime notices, and COMPONENTS.tsv from SOURCE.lock).
+# notices of code embedded in them, the static glibc and GCC runtime notices,
+# and COMPONENTS.tsv from SOURCE.lock).
 set -euo pipefail
 UI_SOURCE=${1:?usage: build_sendspind.sh <ui-source> <public-deps-root> <output-dir>}
 DEPS=${2:?usage: build_sendspind.sh <ui-source> <public-deps-root> <output-dir>}
@@ -90,6 +91,27 @@ for name in "${!TREE[@]}"; do
   done
   [[ "$found" == 1 ]] || fail "no license text in Sendspin source $name"
 done
+# Code by other authors that a dependency embeds: its terms are in the source
+# files, not in the dependency's own LICENSE.
+# IXUuid.cpp has no notice to take: it only names its origin,
+# https://github.com/r-lyeh-archived/sole, whose zlib license asks for the notice
+# in source distributions, not in binary ones.
+install -m 0644 "${TREE[noise-c]}/src/crypto/x25519/x25519-license.txt" "$licenses/noise-c/"
+python3 -B - "${TREE[ixwebsocket]}/ixwebsocket" "$licenses/ixwebsocket/EMBEDDED-NOTICES.txt" \
+  IXBase64.h IXUrlParser.cpp IXUtf8Validator.h IXWebSocketHandshakeKeyGen.h \
+  IXWebSocketPerMessageDeflate.cpp IXWebSocketTransport.cpp <<'PY'
+import pathlib, re, sys
+source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+notices = []
+for name in sys.argv[3:]:
+    # The first comment: one block, or consecutive // lines with blank lines between.
+    match = re.search(r"/\*.*?\*/|(?://[^\n]*\n\n*)+", (source / name).read_text(encoding="utf-8"), re.S)
+    notice = match.group(0).strip() if match else ""
+    if "Copyright" not in notice or not re.search(r"Redistribution|Permission is", notice):
+        sys.exit(f"ERROR: {name} no longer starts with its license notice")
+    notices.append(f"{name}\n\n{notice}\n")
+target.write_text("\n".join(notices), encoding="utf-8")
+PY
 install -m 0644 "$NOTICES/glibc-copyright" "$licenses/glibc-copyright"
 install -m 0644 "$NOTICES/gcc-runtime-copyright" "$licenses/gcc-runtime-copyright"
 python3 -B - "$HERE/SOURCE.lock" "$licenses/COMPONENTS.tsv" <<'PY'
