@@ -77,6 +77,7 @@
 #   SENDSPIN_{CONFIGURE,BUILD,TEST,RUN}_TIMEOUT  per-step timeouts in seconds
 #
 set -euo pipefail
+export LC_ALL=C  # the ELF checks read readelf's English field names
 
 PYTHON=${SENDSPIN_PYTHON:-python3}
 

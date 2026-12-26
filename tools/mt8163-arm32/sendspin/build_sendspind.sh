@@ -69,9 +69,9 @@ cmake --build "$work/build" --target sendspind -j "$JOBS"
 mkdir -p "$OUT"
 "${CROSS_PREFIX}strip" -o "$OUT/libreecho-sendspind" "$work/build/sendspind"
 chmod 0755 "$OUT/libreecho-sendspind"
-header=$("${CROSS_PREFIX}readelf" -h "$OUT/libreecho-sendspind")
-programs=$("${CROSS_PREFIX}readelf" -lW "$OUT/libreecho-sendspind")
-dynamic=$("${CROSS_PREFIX}readelf" -dW "$OUT/libreecho-sendspind")
+header=$(LC_ALL=C "${CROSS_PREFIX}readelf" -h "$OUT/libreecho-sendspind")
+programs=$(LC_ALL=C "${CROSS_PREFIX}readelf" -lW "$OUT/libreecho-sendspind")
+dynamic=$(LC_ALL=C "${CROSS_PREFIX}readelf" -dW "$OUT/libreecho-sendspind")
 grep -q 'Machine:[[:space:]]*ARM' <<<"$header" || fail "sendspind is not an ARM executable"
 grep -q 'Type:[[:space:]]*EXEC' <<<"$header" || fail "sendspind is not a static executable"
 ! grep -q 'INTERP' <<<"$programs" || fail "sendspind requests a dynamic loader"
