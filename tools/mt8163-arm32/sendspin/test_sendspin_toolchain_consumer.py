@@ -210,6 +210,7 @@ def _load_verifier():
         spec = importlib.util.spec_from_file_location("platform_fixture_armhf_toolchain",
                                                       VERIFIER_PATH)
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module  # its dataclasses look their module up there
         spec.loader.exec_module(module)
         _LOADED["module"] = module
     return _LOADED["module"]
