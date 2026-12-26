@@ -112,6 +112,9 @@ for name in sys.argv[3:]:
     notices.append(f"{name}\n\n{notice}\n")
 target.write_text("\n".join(notices), encoding="utf-8")
 PY
+# micro-flac names Nayuki's Simple FLAC as its basis but does not carry its
+# notice; the text is the header of SimpleDecodeFlacToWav.java there.
+install -m 0644 "$NOTICES/Nayuki-Simple-FLAC-MIT.txt" "$licenses/micro-flac/EMBEDDED-NOTICES.txt"
 install -m 0644 "$NOTICES/glibc-copyright" "$licenses/glibc-copyright"
 install -m 0644 "$NOTICES/gcc-runtime-copyright" "$licenses/gcc-runtime-copyright"
 python3 -B - "$HERE/SOURCE.lock" "$licenses/COMPONENTS.tsv" <<'PY'
