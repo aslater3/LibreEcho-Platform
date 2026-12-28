@@ -187,8 +187,9 @@ static void sendspin_service(struct sendspin_state *sp)
  * DATA round trip into socket latency instead of a period.  pcm_writei()
  * then finds room and does not block; the PCM still paces the loop.
  * Called between staging and the write: a DATA serviced here only queues
- * for the next period, and a generation change here is fenced by the
- * sink's stale-generation commit rejection.
+ * for the next period, and when the generation ends here the sink rejects
+ * the staged period's commit as stale, so it cannot advance a successor.
+ * sendspin_account_range() accepts that rejection; the PCM keeps running.
  *
  * Only with a timing model: that is what established that the PCM's
  * hardware pointer is trustworthy.  Without one -- or with no peer, or a
@@ -510,10 +511,18 @@ static int sendspin_account_range(struct sendspin_state *sp,
 
     /* Commit exactly the real source frames the hardware accepted; the queue
      * head advances so those frames are never rendered a second time. */
-    if (source_accepted > 0u &&
-        le_audio_sink_commit(sp->sink, sp->epoch, sp->generation,
-                             source_accepted) != LE_AUDIO_SINK_OK)
-        return -1;
+    if (source_accepted > 0u) {
+        status = le_audio_sink_commit(sp->sink, sp->epoch, sp->generation,
+                                      source_accepted);
+        /* The generation can end while this period waits for ring space: by
+         * a CANCEL (every seek sends one), a successor OPEN or the peer
+         * hanging up.  The sink has then emptied its queue: nothing is left
+         * to consume, and the PCM did take the period.  Failing here would
+         * close the output, only to reopen it within the hold. */
+        if (status != LE_AUDIO_SINK_OK &&
+            status != LE_AUDIO_SINK_ERR_STALE_GENERATION)
+            return -1;
+    }
     return 0;
 }
 

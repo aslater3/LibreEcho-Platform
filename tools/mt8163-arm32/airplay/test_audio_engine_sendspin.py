@@ -29,6 +29,9 @@ Every gap named in the Task 4b acceptance list has an executable scenario:
               fabricated finish (a calibrated estimate is injected explicitly)
   priority  - a higher-priority bus ducks/mutes Sendspin but still consumes it
   cleanup   - timing/sink teardown is idempotent and order-safe
+  seek      - a CANCEL (and the successor OPEN) or a hang-up between staging
+              and the write ends the generation, not the output: the PCM
+              stays open until the output hold has run out
 
 Task 4b-fence closes three loop-level gaps with real RED/GREEN regressions:
 
@@ -867,6 +870,111 @@ int main(int argc, char **argv)
         open_generation(&g_sendspin, argv[1], gen + 1u);
     }
 
+    /* ---- a commit the live generation cannot honour is still fatal ---- */
+    {
+        uint32_t gen = g_sendspin.generation;
+
+        check(queue_source(sink, epoch, gen, 0u, 0u, 100u, 500) ==
+              LE_AUDIO_SINK_OK, "over-commit source submit rejected");
+        reset_fake_pcm();
+        check(sendspin_write_and_account(&g_sendspin, pcm, output, PERIOD_SIZE,
+                                         PERIOD_SIZE, 0u, &reference,
+                                         0u) == -1,
+              "a commit beyond the live queue was accepted");
+        check(g_sendspin.have_generation == 0,
+              "a commit beyond the live queue left the generation live");
+        open_generation(&g_sendspin, argv[1], gen + 1u);
+    }
+
+    /* ---- the generation ends between staging and the write ----
+     * The engine services the socket while a staged period waits for ring
+     * space, so a CANCEL, a CANCEL and the successor's OPEN and DATA, or the
+     * peer hanging up can land there.  The PCM took the whole period: that is
+     * not a write error, and a successor must be left exactly as its own
+     * client set it up. */
+    {
+        enum { ENDS_CANCEL, ENDS_SUCCESSOR, ENDS_HANGUP, ENDS };
+        static const char *const failed[ENDS] = {
+            "CANCEL was reported as a PCM write failure",
+            "CANCEL with a successor was reported as a PCM write failure",
+            "a hang-up was reported as a PCM write failure"
+        };
+        struct le_audio_timing *saved = g_sendspin.timing;
+        int end;
+
+        for (end = 0; end < ENDS; ++end) {
+            const int successor = end == ENDS_SUCCESSOR;
+            struct le_audio_timing *fresh = make_calibrated_timing(pcm);
+            struct le_audio_sink_progress after;
+            struct le_audio_timing_progress tp;
+            uint32_t gen = g_sendspin.generation;
+
+            check(fresh != NULL, "seek timing create failed");
+            g_sendspin.timing = fresh;
+            check(queue_source(sink, epoch, gen, 0u, 0u, PERIOD_SIZE, 600) ==
+                  LE_AUDIO_SINK_OK, "seek source submit rejected");
+            /* As the loop does before each period; also renews the hold. */
+            check(sendspin_live(&g_sendspin) &&
+                  sendspin_stage(&g_sendspin) == PERIOD_SIZE,
+                  "seek period was not staged");
+            /* open_generation() has closed its socket: servicing it now reads
+             * the hang-up. */
+            if (end == ENDS_HANGUP)
+                sendspin_service(&g_sendspin);
+            else
+                check(le_audio_sink_cancel(sink, epoch, gen) ==
+                      LE_AUDIO_SINK_OK, "seek CANCEL rejected");
+            if (successor) {
+                check(le_audio_sink_session_open(
+                          sink, LE_AUDIO_SINK_SOURCE_SENDPIN, gen + 1u,
+                          LE_AUDIO_SINK_OUTPUT_RATE,
+                          LE_AUDIO_SINK_OUTPUT_CHANNELS,
+                          LE_AUDIO_SINK_FORMAT_S16_LE) == LE_AUDIO_SINK_OK,
+                      "seek successor OPEN rejected");
+                check(queue_source(sink, epoch, gen + 1u, 0u, 0u, 700u, 700) ==
+                      LE_AUDIO_SINK_OK, "seek successor DATA rejected");
+            }
+            reset_fake_pcm();
+            /* The old period is all the ring holds, none of it played yet. */
+            fake_avail = pcm_get_buffer_size(pcm) - PERIOD_SIZE;
+            check(sendspin_write_and_account(&g_sendspin, pcm, output,
+                                             PERIOD_SIZE,
+                                             g_sendspin.stage_frames,
+                                             g_sendspin.first_frame,
+                                             &reference, 0u) == 0,
+                  failed[end]);
+            check(le_audio_timing_submitted(fresh) == PERIOD_SIZE,
+                  "seek lost hardware frames from the timing ledger");
+            check(le_audio_timing_progress(fresh, &tp) == LE_AUDIO_TIMING_OK &&
+                  !tp.fenced && tp.valid && tp.source_valid &&
+                  tp.generation == gen,
+                  "the timing ledger lost the old period after the seek");
+            check(le_audio_sink_get_progress(sink, &after) == LE_AUDIO_SINK_OK,
+                  "seek progress failed");
+            check(after.active == successor &&
+                  after.queued_frames == (successor ? 700u : 0u) &&
+                  after.submitted_frames == 0u,
+                  "the old period was charged to the successor");
+            check((after.flags & (LE_AUDIO_SINK_PROGRESS_TIMING_VALID |
+                                  LE_AUDIO_SINK_PROGRESS_TIMING_ERROR)) == 0u,
+                  "the old period published timing for the successor");
+            sendspin_sync_identity(&g_sendspin);
+            check(g_sendspin.have_generation == successor &&
+                  (!successor || g_sendspin.generation == gen + 1u),
+                  "the engine did not follow the sink after the seek");
+            if (!successor) {
+                check(sendspin_held(&g_sendspin) && period_ready(sources),
+                      "the output was not held after the generation ended");
+                g_sendspin.hold_until_us = sendspin_now_us() - 1;
+                check(!sendspin_held(&g_sendspin) && !period_ready(sources),
+                      "the ended generation outlived the output hold");
+            }
+            open_generation(&g_sendspin, argv[1], g_sendspin.generation + 1u);
+            le_audio_timing_destroy(fresh);
+        }
+        g_sendspin.timing = saved;
+    }
+
     /* ---- finite FINISH drain: no endless silence once finished ---- */
     {
         struct le_audio_sink_progress p4;
@@ -1238,6 +1346,9 @@ struct engine_log {
     uint32_t audit_led;      /* subset of audit_denied: LED socket connects */
     uint32_t rt_underruns;
     struct ev ev[EV_MAX];
+    /* LibreEcho-UI's test_sendspin_sdk_host.py reads the fields above by offset. */
+    uint32_t foreign_samples; /* staged under the wrong generation */
+    uint32_t played_ahead;    /* PROGRESS ahead of the ring's playhead */
 };
 
 #define LOG_MAGIC 0x4C4F4F50u
@@ -1247,6 +1358,8 @@ static int g_ev_n;
 static int g_audit_denied;
 static int g_audit_led;
 static uint32_t g_rt_underruns;   /* real-time ring ran dry before a write */
+static uint32_t g_foreign_samples;
+static uint32_t g_played_ahead;
 static int g_slow_unmute_pending; /* SCEN_RTSTART: one hardware-like mixer stall */
 static char g_root[700];
 static int g_ev_fd = -1;
@@ -1463,8 +1576,23 @@ struct pcm {
 #define SCEN_THROUGHPUT 16
 #define SCEN_IDLEWAKE 17
 #define SCEN_RTSTART 18
+/* Generations that end mid-stream on the real-time ring with the output hold
+ * on: seeks with the S16 (Echo Dot) and S32_LE (Echo 2) geometry, and a client
+ * that hangs up and comes back. */
+#define SCEN_SEEK 19
+#define SCEN_WIDE_SEEK 20
+#define SCEN_HANGUP 21
+#define SEEK_HOLD_US 1000000LL
+#define SEEK_SAMPLE(generation) ((int16_t)((generation) * 1000u))
 
 static int g_scen;
+
+static int seek_scenario(void)
+{
+    return g_scen == SCEN_SEEK || g_scen == SCEN_WIDE_SEEK ||
+           g_scen == SCEN_HANGUP;
+}
+
 static int g_fail_open;
 static int g_fail_prepare;
 static int g_no_timing_buffer;   /* opened PCM reports a 0-frame buffer */
@@ -1572,7 +1700,9 @@ void pcm_close(struct pcm *pcm)
         return;
     }
     g_paced_pcm_open = 0;
-    logev(T_PCM_CLOSE, 0u, 0u, 0u, 0);
+    logev(T_PCM_CLOSE, g_sendspin.hold_until_us != 0 &&
+                       sendspin_now_us() >= g_sendspin.hold_until_us,
+          0u, 0u, 0);
     {
         char path[760];
         FILE *out;
@@ -1616,7 +1746,8 @@ unsigned int pcm_get_buffer_size(const struct pcm *pcm)
 static int fake_realtime(void)
 {
     static int cached = -1;
-    if (g_scen == SCEN_THROUGHPUT || g_scen == SCEN_RTSTART)
+    if (g_scen == SCEN_THROUGHPUT || g_scen == SCEN_RTSTART ||
+        seek_scenario())
         return 1;
     if (cached < 0)
         cached = getenv("LE_FAKE_PCM_REALTIME") != NULL;
@@ -1690,6 +1821,62 @@ static void rt_block_until_room(struct pcm *pcm, unsigned int frames)
     }
 }
 
+/* Seek scenarios: which source frames the last periods put into the ring.  It
+ * holds two periods at most, so anything older than four has played out. */
+static struct {
+    uint32_t generation;
+    uint32_t frames;
+    uint64_t first_frame;
+    uint64_t stream_frame;      /* position in everything written so far */
+} g_staged[4];
+static unsigned int g_staged_n;
+static uint64_t g_stream_frames;
+
+static void seek_record_period(unsigned int frame_count)
+{
+    size_t i;
+
+    if (g_sendspin.have_generation && g_sendspin.stage_frames > 0u) {
+        for (i = 0; i < g_sendspin.stage_frames * OUTPUT_CHANNELS; ++i)
+            if (g_sendspin.stage[i] != SEEK_SAMPLE(g_sendspin.generation))
+                g_foreign_samples += 1u;
+        i = g_staged_n++ % 4u;
+        g_staged[i].generation = g_sendspin.generation;
+        g_staged[i].frames = (uint32_t)g_sendspin.stage_frames;
+        g_staged[i].first_frame = g_sendspin.first_frame;
+        g_staged[i].stream_frame = g_stream_frames;
+    }
+    g_stream_frames += frame_count;
+}
+
+/* What the sink publishes was observed earlier than `queued`, so it may lag
+ * the ring but never lead it. */
+static void seek_check_playhead(unsigned int queued)
+{
+    struct le_audio_sink_progress progress;
+    uint64_t head = g_stream_frames - queued, played = 0u;
+    unsigned int i;
+
+    if (!g_sendspin.sink ||
+        le_audio_sink_get_progress(g_sendspin.sink, &progress) !=
+            LE_AUDIO_SINK_OK || !progress.active)
+        return;
+    for (i = 0; i < 4u; ++i) {
+        uint64_t into;
+
+        if (g_staged[i].generation != progress.generation ||
+            head <= g_staged[i].stream_frame)
+            continue;
+        into = head - g_staged[i].stream_frame;
+        if (into > g_staged[i].frames)
+            into = g_staged[i].frames;
+        if (g_staged[i].first_frame + into > played)
+            played = g_staged[i].first_frame + into;
+    }
+    if (progress.played_frames > played)
+        g_played_ahead += 1u;
+}
+
 int pcm_get_htimestamp(struct pcm *pcm, unsigned int *avail,
                        struct timespec *timestamp)
 {
@@ -1704,6 +1891,8 @@ int pcm_get_htimestamp(struct pcm *pcm, unsigned int *avail,
         return -1;
     if (pcm && fake_realtime()) {
         *avail = pcm->buffer_frames - rt_queued(pcm, timestamp);
+        if (seek_scenario())
+            seek_check_playhead(pcm->buffer_frames - *avail);
         return 0;
     }
     /* Deterministic fully-drained ring: nothing left in flight, so the
@@ -1781,6 +1970,8 @@ int pcm_writei(struct pcm *pcm, const void *data, unsigned int frame_count)
 
     if (!samples)
         return -1;
+    if (seek_scenario())
+        seek_record_period(accepted);
     if (pcm && fake_realtime()) {
         pcm->rt_dry_checked = 0;
         rt_block_until_room(pcm, accepted);
@@ -1941,6 +2132,8 @@ static void dump_log(const char *root, int rc)
     out->audit_denied = (uint32_t)g_audit_denied;
     out->audit_led = (uint32_t)g_audit_led;
     out->rt_underruns = g_rt_underruns;
+    out->foreign_samples = g_foreign_samples;
+    out->played_ahead = g_played_ahead;
     memcpy(out->ev, g_ev, sizeof(struct ev) * (size_t)g_ev_n);
     (void)snprintf(path, sizeof(path), "%s/engine.log", root);
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
@@ -1987,7 +2180,9 @@ static void child_main(const char *root, int scen, int ev_w, int ctl_r)
     g_no_timing_buffer = 0;
     g_hts_fail = 0;
     g_wide_ok = (scen == SCEN_WIDE_FINISH || scen == SCEN_WIDE_EPIPE ||
-                 scen == SCEN_RTSTART);
+                 scen == SCEN_RTSTART || scen == SCEN_WIDE_SEEK);
+    if (seek_scenario())
+        g_sendspin_hold_us = SEEK_HOLD_US;
     g_rt_underruns = 0u;
     g_slow_unmute_pending = (scen == SCEN_RTSTART);
     if (scen == SCEN_MIXFAIL)
@@ -2297,6 +2492,16 @@ static int cl_finish(int fd, uint32_t epoch, uint32_t gen, uint64_t total,
     return send_datagram(fd, LE_AUDIO_SINK_TYPE_FINISH, p, sizeof(p));
 }
 
+static int cl_cancel(int fd, uint32_t epoch, uint32_t gen)
+{
+    uint8_t p[LE_AUDIO_SINK_RESET_PAYLOAD_BYTES];
+
+    memset(p, 0, sizeof(p));
+    le_audio_sink_put_u32(p + 0, epoch);
+    le_audio_sink_put_u32(p + 4, gen);
+    return send_datagram(fd, LE_AUDIO_SINK_TYPE_CANCEL, p, sizeof(p));
+}
+
 static int cl_progress(int fd, uint32_t epoch, uint32_t gen, uint8_t *out,
                        uint32_t *outlen)
 {
@@ -2432,8 +2637,7 @@ static int load_log(const char *root)
         return -1;
     n = read(fd, &g_log, sizeof(g_log));
     close(fd);
-    if (n < (ssize_t)offsetof(struct engine_log, ev) ||
-        g_log.magic != LOG_MAGIC)
+    if (n != (ssize_t)sizeof(g_log) || g_log.magic != LOG_MAGIC)
         return -1;
     if (g_log.count > EV_MAX)
         g_log.count = EV_MAX;
@@ -2546,7 +2750,8 @@ static void checkf(const char *tag, const char *message, int cond)
 static const char *const g_scen_names[] = {
     "", "prime", "finish", "legacy", "epipe", "restart", "mixfail",
     "prepfail", "stop", "media", "pcmfail", "notiming", "notiminglegacy",
-    "queryfail", "widefinish", "wideepipe", "throughput", "idlewake", "rtstart"
+    "queryfail", "widefinish", "wideepipe", "throughput", "idlewake", "rtstart",
+    "seek", "wideseek", "hangup"
 };
 
 static void make_root(const char *base, const char *name, char *out,
@@ -3559,8 +3764,9 @@ static double mono_seconds(void)
 /* One stop-and-wait DATA as the companion sends it: a CAPACITY refusal
  * accepts nothing and the same sequence is offered again once there is room;
  * CREDIT is the only acceptance. */
-static int cl_data_until_credit(int fd, uint32_t epoch, uint32_t seq,
-                                uint64_t first, uint32_t frames)
+static int cl_data_until_credit(int fd, uint32_t epoch, uint32_t gen,
+                                uint32_t seq, uint64_t first, uint32_t frames,
+                                int16_t value)
 {
     int tries;
 
@@ -3569,7 +3775,7 @@ static int cl_data_until_credit(int fd, uint32_t epoch, uint32_t seq,
         uint8_t tmp[64];
         uint32_t tl = 0;
 
-        if (cl_data(fd, epoch, 1u, seq, first, frames, 1000, 0) != 0 ||
+        if (cl_data(fd, epoch, gen, seq, first, frames, value, 0) != 0 ||
             recv_datagram(fd, &t, tmp, &tl) != 0)
             return -1;
         if (t == LE_AUDIO_SINK_TYPE_CREDIT)
@@ -3612,12 +3818,14 @@ static void scen_throughput(const char *base)
               "throughput: OPEN failed");
         /* Fill the startup ring and queue first; then measure steady state. */
         while (ok && first < 4u * PERIOD_SIZE) {
-            ok = cl_data_until_credit(fd, epoch, seq++, first, chunk) == 0;
+            ok = cl_data_until_credit(fd, epoch, 1u, seq++, first,
+                                      chunk, 1000) == 0;
             first += chunk;
         }
         start = mono_seconds();
         while (ok && (elapsed = mono_seconds() - start) < 1.5) {
-            ok = cl_data_until_credit(fd, epoch, seq++, first, chunk) == 0;
+            ok = cl_data_until_credit(fd, epoch, 1u, seq++, first,
+                                      chunk, 1000) == 0;
             first += chunk;
         }
         if (!ok)
@@ -3679,7 +3887,8 @@ static void scen_rtstart(const char *base)
               "rtstart: OPEN failed");
         start = mono_seconds();
         while (ok && mono_seconds() - start < 1.0) {
-            ok = cl_data_until_credit(fd, epoch, seq++, first, chunk) == 0;
+            ok = cl_data_until_credit(fd, epoch, 1u, seq++, first,
+                                      chunk, 1000) == 0;
             first += chunk;
         }
         check(ok, "rtstart: the engine stopped crediting a fed generation (XRUN fence?)");
@@ -3698,6 +3907,122 @@ static void scen_rtstart(const char *base)
           "playback (FIFO tick wait)");
     check(g_log.audit_denied == g_log.audit_led,
           "rtstart: the loop reached an external /sys /dev /run /data path");
+}
+
+/* Feed one generation as the companion does until the engine reports `frames`
+ * of it played.  The deadline only ends a run that would never get there. */
+static int feed_until_played(int fd, uint32_t epoch, uint32_t gen,
+                             uint64_t frames)
+{
+    const uint32_t chunk = 512u;
+    const double start = mono_seconds();
+    uint64_t first = 0;
+    uint32_t seq = 0;
+
+    while (mono_seconds() - start < 20.0) {
+        uint8_t prog[64];
+        uint32_t proglen = 0;
+
+        if (cl_data_until_credit(fd, epoch, gen, seq++, first, chunk,
+                                 SEEK_SAMPLE(gen)) != 0 ||
+            cl_progress(fd, epoch, gen, prog, &proglen) != 0)
+            return -1;
+        first += chunk;
+        if (le_audio_sink_get_u64(prog + 32) >= frames)
+            return 0;
+    }
+    return -1;
+}
+
+/* Generations that end while their queue is full: by the CANCEL a seek sends,
+ * or by the client hanging up.  The engine spends most of every period
+ * servicing the socket with a period already staged, so that is where the end
+ * is read.  The output hold exists for this case: one PCM must carry all
+ * generations and the silence between them, and close once the hold after the
+ * last generation has run out.  Nothing here depends on how long a step took:
+ * the child checks the hold against the engine's own deadline. */
+static void run_seek(const char *base, int scen, const char *tag)
+{
+    char root[600];
+    char sock[700];
+    pid_t pid;
+    int ev, ctl, fd;
+    uint32_t epoch = 0, status = 0, gen;
+    const uint32_t generations = 6u;
+
+    make_root(base, g_scen_names[scen], root, sizeof(root));
+    (void)snprintf(sock, sizeof(sock), "%s/sendspin.sock", root);
+    if (spawn(root, scen, &pid, &ev, &ctl) != 0) {
+        checkf(tag, "spawn failed", 0);
+        return;
+    }
+    fd = connect_client(sock, 3000);
+    checkf(tag, "connect failed", fd >= 0);
+    for (gen = 1u; fd >= 0 && gen <= generations; ++gen) {
+        checkf(tag, "OPEN failed",
+               cl_open(fd, gen, &epoch, &status) == 0 && status == 0u);
+        checkf(tag, "a fed generation was not reported as playing",
+               feed_until_played(fd, epoch, gen, 2u * PERIOD_SIZE) == 0);
+        if (scen == SCEN_HANGUP) {
+            close(fd);
+            fd = -1;
+        } else {
+            checkf(tag, "CANCEL send failed", cl_cancel(fd, epoch, gen) == 0);
+        }
+        if (gen == generations)
+            break;
+        /* Alternate: the output is held for a while, or the next generation
+         * arrives within the same staged period. */
+        if (gen & 1u)
+            usleep(100000u);
+        if (fd < 0) {
+            fd = connect_client(sock, 3000);
+            checkf(tag, "reconnect failed", fd >= 0);
+        }
+    }
+    checkf(tag, "the output never closed after the hold",
+           wait_event(ev, 'C', 8000) == 0);
+    if (fd >= 0)
+        close(fd);
+    (void)finish_child(pid, ev, ctl);
+    checkf(tag, "engine log missing", load_log(root) == 0);
+    checkf(tag, "the PCM was closed and reopened between generations",
+           count_tag(T_PCM_OPEN) == 1 && count_tag(T_PCM_CLOSE) == 1);
+    {
+        int c = index_tag(T_PCM_CLOSE, 0);
+
+        checkf(tag, "the output closed before the hold ran out",
+               c >= 0 && g_log.ev[c].a == 1u);
+    }
+    checkf(tag, "the PCM was re-prepared between generations",
+           count_tag(T_PCM_PREPARE) == 1);
+    checkf(tag, "the amplifier was switched between generations",
+           count_mix(C_AMP, 1u) == 1);
+    checkf(tag, "a period carried another generation's samples",
+           g_log.foreign_samples == 0u);
+    checkf(tag, "PROGRESS reported frames the ring had not played",
+           g_log.played_ahead == 0u);
+    if (g_log.rt_underruns)
+        fprintf(stderr, "%s: %u underrun(s)\n", tag, (unsigned)g_log.rt_underruns);
+    checkf(tag, "wrong PCM format",
+           (count_tag(T_PCM_WIDE_OPEN) > 0) == (scen == SCEN_WIDE_SEEK));
+    checkf(tag, "the loop reached an external /sys /dev /run /data path",
+           g_log.audit_denied == g_log.audit_led);
+}
+
+static void scen_seek(const char *base)
+{
+    run_seek(base, SCEN_SEEK, "seek");
+}
+
+static void scen_wide_seek(const char *base)
+{
+    run_seek(base, SCEN_WIDE_SEEK, "wideseek");
+}
+
+static void scen_hangup(const char *base)
+{
+    run_seek(base, SCEN_HANGUP, "hangup");
 }
 
 /* An idle engine must answer the companion promptly: its control ops are
@@ -3869,6 +4194,9 @@ static const struct loop_scenario g_loop_scenarios[] = {
     { "throughput", scen_throughput },
     { "idlewake", scen_idlewake },
     { "rtstart", scen_rtstart },
+    { "seek", scen_seek },
+    { "wideseek", scen_wide_seek },
+    { "hangup", scen_hangup },
 };
 
 int main(int argc, char **argv)
@@ -3895,7 +4223,8 @@ int main(int argc, char **argv)
     audit_selftest(argv[1]);
     g_profile_dir = getenv("LE_AUDIO_ENGINE_SENDSPIN_PROFILE_DIR");
     /* The loop scenarios bound pacing after a generation ends; the output
-     * hold (unit-tested in engine-sendspin) would add seconds of silence. */
+     * hold (unit-tested in engine-sendspin) would add seconds of silence.
+     * The seek scenarios turn a short one back on in their own child. */
     g_sendspin_hold_us = 0;
     for (i = 0; i < count; ++i) {
         if (selected >= 0 && (int)i != selected)
