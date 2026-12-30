@@ -1,0 +1,1503 @@
+diff --git a/.claude/skills/house-patterns/SKILL.md b/.claude/skills/house-patterns/SKILL.md
+index 3a168d5bd6713f11465e5c0938858e048971aec8..e576c0056732426ef06a4dc5510dacd37be4ff12 100644
+--- a/.claude/skills/house-patterns/SKILL.md
++++ b/.claude/skills/house-patterns/SKILL.md
+@@ -94,7 +94,9 @@ the descriptions in `docs/internals.md`:
+   the codec gate
+   `SENDSPIN_ENABLE_OPUS` only in `src/decoder.h`, `src/decoder.cpp`,
+   `src/player_role.cpp`, `src/source_role.cpp`, `src/source_task.cpp`, and
+-  the source's Opus encoder list in `cmake/sources.cmake`; the host-only
++  the source's Opus encoder list in `cmake/sources.cmake`; the resampler gate
++  `SENDSPIN_ENABLE_CONTINUOUS_SYNC` only in its own source list in
++  `cmake/sources.cmake`; the host-only
+   message trace gate `SENDSPIN_ENABLE_MESSAGE_TRACE` only in
+   `include/sendspin/config.h`, `src/connection.h`, `src/connection.cpp`,
+   `src/connection_manager.cpp`, `src/noise_transport.h`,
+diff --git a/CLAUDE.md b/CLAUDE.md
+index e9ed21b95a0d8c8f51e988cdcaa7c63e88878b35..99d078efd2402f2cfb4b81583487e5bfdccd9ee6 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -25,6 +25,7 @@ The library provides `SendspinClient` as the main public API. It handles the ful
+ - `SinkClock` (`sink_clock.h`): Kalman filter over the audio output's playback reports; estimates when the next audio written plays and how fast the output drifts, for the sync task to steer by
+ - `OutputGaps` (`output_gaps.h`): finds in the same reports where the output ran dry, for the statistics
+ - `CorrectionRate` (`correction_rate.h`): turns the sync error and the drift into whole frames for soft sync to insert or drop, easing the change of speed
++- `FractionalResampler` (`fractional_resampler.h`): plays PCM faster or slower by parts per million through a windowed sinc, with no frame inserted or dropped; built only with `SENDSPIN_ENABLE_CONTINUOUS_SYNC`
+ - `SendspinConnection` (`connection.h`): abstract WebSocket connection base
+ - `SendspinServerConnection` / `SendspinClientConnection`: platform-specific WebSocket transports (ESP uses `esp_websocket_client`/`esp_http_server`, host uses IXWebSocket)
+ - `NoiseHandshake` (`noise_handshake.h`): drives the Noise KKpsk2 handshake frames and resolves the PSK through `RecordStore`
+@@ -43,7 +44,7 @@ The library provides `SendspinClient` as the main public API. It handles the ful
+ 
+ Roles are added to the client at runtime via `add_player()`, `add_metadata()`, etc. Each role receives a `SendspinClient*` at construction time and uses it to access shared services (time sync, state publishing, message sending). The consumer provides behavior by implementing listener interfaces (`PlayerRoleListener`, `MetadataRoleListener`, etc.) and setting them via `set_listener()`. Required callbacks are pure virtual; optional callbacks have default no-op implementations. The client dispatches messages to roles via null-pointer checks on role pointers.
+ 
+-Roles can be disabled at compile time via `SENDSPIN_ENABLE_*` cmake options (host build) or Kconfig entries (ESP-IDF build). When a role is disabled, its source files are not compiled and its `add_*()` declaration, accessor, and `unique_ptr` member are removed from `client.h`. Role `#ifdef` guards live in exactly two places in the library: `cmake/sources.cmake` (source lists) and `include/sendspin/client.h`, `src/client.cpp` and `src/client_dispatch.cpp` (dispatch points); the codec gate `SENDSPIN_ENABLE_OPUS` (cmake option / Kconfig entry, default on) lives only in `src/decoder.h`, `src/decoder.cpp`, `src/player_role.cpp`, `src/source_role.cpp`, and `src/source_task.cpp`, plus the `SENDSPIN_SOURCE_OPUS_SOURCES` list (`src/source_encoder_opus.cpp`) in `cmake/sources.cmake`. The host-only message trace gate `SENDSPIN_ENABLE_MESSAGE_TRACE` (cmake option, default off, no Kconfig entry) lives only in `include/sendspin/config.h`, `src/connection.h`, `src/connection.cpp`, `src/connection_manager.cpp`, `src/noise_transport.h`, `src/noise_transport.cpp`, and the `SENDSPIN_MESSAGE_TRACE_SOURCES` list (`src/message_trace.cpp`). Examples and tests guard their own role and opus usage like any consumer. micro-flac is only linked when the player or source role is enabled; micro-opus only with `SENDSPIN_ENABLE_OPUS` and the player or source role enabled.
++Roles can be disabled at compile time via `SENDSPIN_ENABLE_*` cmake options (host build) or Kconfig entries (ESP-IDF build). When a role is disabled, its source files are not compiled and its `add_*()` declaration, accessor, and `unique_ptr` member are removed from `client.h`. Role `#ifdef` guards live in exactly two places in the library: `cmake/sources.cmake` (source lists) and `include/sendspin/client.h`, `src/client.cpp` and `src/client_dispatch.cpp` (dispatch points); the codec gate `SENDSPIN_ENABLE_OPUS` (cmake option / Kconfig entry, default on) lives only in `src/decoder.h`, `src/decoder.cpp`, `src/player_role.cpp`, `src/source_role.cpp`, and `src/source_task.cpp`, plus the `SENDSPIN_SOURCE_OPUS_SOURCES` list (`src/source_encoder_opus.cpp`) in `cmake/sources.cmake`. The player role's resampler gate `SENDSPIN_ENABLE_CONTINUOUS_SYNC` (cmake option, default on / Kconfig entry, default off) lives only in the `SENDSPIN_CONTINUOUS_SYNC_SOURCES` list (`src/fractional_resampler.cpp`) in `cmake/sources.cmake`. The host-only message trace gate `SENDSPIN_ENABLE_MESSAGE_TRACE` (cmake option, default off, no Kconfig entry) lives only in `include/sendspin/config.h`, `src/connection.h`, `src/connection.cpp`, `src/connection_manager.cpp`, `src/noise_transport.h`, `src/noise_transport.cpp`, and the `SENDSPIN_MESSAGE_TRACE_SOURCES` list (`src/message_trace.cpp`). Examples and tests guard their own role and opus usage like any consumer. micro-flac is only linked when the player or source role is enabled; micro-opus only with `SENDSPIN_ENABLE_OPUS` and the player or source role enabled.
+ 
+ The consuming platform (e.g., ESPHome) supplies the listener implementations plus `SendspinNetworkProvider` and the optional `SendspinPersistenceProvider`/`SendspinClientListener` providers; `docs/integration-guide.md` has the full wiring, including a minimal working example.
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 185df6d21d80072357fadcb2ba7faab141bdc480..59b4070ab80525cff0d8a64d61cd3ff2c542cb38 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -54,6 +54,12 @@ if(ESP_IDF_BUILD)
+         list(APPEND SENDSPIN_COMPILE_DEFS SENDSPIN_ENABLE_PLAYER)
+     endif()
+ 
++    # CONFIG_SENDSPIN_ENABLE_CONTINUOUS_SYNC exists only while the player role is enabled
++    if(CONFIG_SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++        list(APPEND SENDSPIN_ALL_SOURCES ${SENDSPIN_CONTINUOUS_SYNC_SOURCES})
++        list(APPEND SENDSPIN_COMPILE_DEFS SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++    endif()
++
+     # CONFIG_SENDSPIN_ENABLE_OPUS exists only while the player or the source role is enabled
+     if(CONFIG_SENDSPIN_ENABLE_OPUS)
+         list(APPEND SENDSPIN_COMPILE_DEFS SENDSPIN_ENABLE_OPUS)
+@@ -161,6 +167,10 @@ else()
+     # patent-encumbered; see the player and source role specs.
+     option(SENDSPIN_ENABLE_OPUS "Enable Opus in the player and source roles" ON)
+ 
++    # The player's resampler, for sync corrections that insert and drop no frame. Off in the ESP-IDF
++    # build's Kconfig: its table is 128 KiB, and every sample of the stream runs through it.
++    option(SENDSPIN_ENABLE_CONTINUOUS_SYNC "Enable the player role's fractional resampler" ON)
++
+     # Plaintext trace of every protocol message (SendspinClientConfig::message_trace), for
+     # conformance tooling. Host only: the ESP-IDF build has no switch for it.
+     option(SENDSPIN_ENABLE_MESSAGE_TRACE "Enable the plaintext protocol message trace" OFF)
+@@ -175,6 +185,9 @@ else()
+ 
+     if(SENDSPIN_ENABLE_PLAYER)
+         list(APPEND SENDSPIN_ALL_SOURCES ${SENDSPIN_PLAYER_SOURCES})
++        if(SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++            list(APPEND SENDSPIN_ALL_SOURCES ${SENDSPIN_CONTINUOUS_SYNC_SOURCES})
++        endif()
+     endif()
+     if(SENDSPIN_ENABLE_CONTROLLER)
+         list(APPEND SENDSPIN_ALL_SOURCES ${SENDSPIN_CONTROLLER_SOURCES})
+@@ -208,6 +221,9 @@ else()
+     if(SENDSPIN_ENABLE_PLAYER)
+         target_compile_definitions(sendspin PUBLIC SENDSPIN_ENABLE_PLAYER)
+     endif()
++    if(SENDSPIN_ENABLE_PLAYER AND SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++        target_compile_definitions(sendspin PUBLIC SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++    endif()
+     if(SENDSPIN_ENABLE_OPUS AND (SENDSPIN_ENABLE_PLAYER OR SENDSPIN_ENABLE_SOURCE))
+         target_compile_definitions(sendspin PUBLIC SENDSPIN_ENABLE_OPUS)
+     endif()
+diff --git a/Kconfig b/Kconfig
+index 59f47fb80fc5e44923462774d983e7965f408750..a5b4472609ee0e4e2d72efefd8f0c072f45f1b31 100644
+--- a/Kconfig
++++ b/Kconfig
+@@ -22,6 +22,15 @@ menu "sendspin-cpp"
+         bool "Enable player role (audio decode/playback)"
+         default y
+ 
++    config SENDSPIN_ENABLE_CONTINUOUS_SYNC
++        bool "Enable the player role's fractional resampler"
++        depends on SENDSPIN_ENABLE_PLAYER
++        default n
++        help
++            Compiles in the filter that plays audio faster or slower without inserting
++            or dropping frames. It takes 128 KiB of flash for its table, and CPU time for
++            every sample of the stream.
++
+     config SENDSPIN_ENABLE_OPUS
+         bool "Enable Opus"
+         depends on SENDSPIN_ENABLE_PLAYER || SENDSPIN_ENABLE_SOURCE
+diff --git a/cmake/sources.cmake b/cmake/sources.cmake
+index 8a2865082b6f4361bc3967ead975c446dc76d049..63a245fc5327f2abedb2cef37ef1e0a8ad8e5f82 100644
+--- a/cmake/sources.cmake
++++ b/cmake/sources.cmake
+@@ -67,6 +67,13 @@ function(sendspin_get_sources BASE_DIR)
+         PARENT_SCOPE
+     )
+ 
++    # The player role's resampler, appended when the role and SENDSPIN_ENABLE_CONTINUOUS_SYNC are on
++    set(SENDSPIN_CONTINUOUS_SYNC_SOURCES
++        ${BASE_DIR}/src/fractional_resampler.cpp
++
++        PARENT_SCOPE
++    )
++
+     set(SENDSPIN_CONTROLLER_SOURCES
+         ${BASE_DIR}/src/controller_role.cpp
+ 
+diff --git a/docs/conventions.md b/docs/conventions.md
+index abe8a94a5e0a3a86b60338e65ba9afe1d72d72ea..00c262a3b0740a8c7d61f350617ca45d9ab5ba30 100644
+--- a/docs/conventions.md
++++ b/docs/conventions.md
+@@ -154,7 +154,9 @@ checklists in `.claude/skills/` apply these standards to a diff.
+   and the codec gate
+   `SENDSPIN_ENABLE_OPUS` only in `src/decoder.h`, `src/decoder.cpp`,
+   `src/player_role.cpp`, `src/source_role.cpp`, `src/source_task.cpp`, and
+-  the source's Opus encoder list in `cmake/sources.cmake`. The host-only
++  the source's Opus encoder list in `cmake/sources.cmake`. The resampler gate
++  `SENDSPIN_ENABLE_CONTINUOUS_SYNC` lives only in its own source list in
++  `cmake/sources.cmake` (`src/fractional_resampler.cpp`). The host-only
+   message trace gate `SENDSPIN_ENABLE_MESSAGE_TRACE` lives only in
+   `include/sendspin/config.h`, `src/connection.h`, `src/connection.cpp`,
+   `src/connection_manager.cpp`, `src/noise_transport.h`,
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index 81af0593f8b9ab013821e7a767394f60e1a5125d..949e370bf8e1fdfd372dcc9bdc19891035c0a0fb 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -1511,6 +1511,7 @@ Available options (all `ON` by default):
+ |---|---|
+ | `SENDSPIN_ENABLE_PLAYER` | Player role, audio decoders (micro-flac, and micro-opus with `SENDSPIN_ENABLE_OPUS`), sync task |
+ | `SENDSPIN_ENABLE_OPUS` | Opus (micro-opus): the player's decoder and the source's encoder; no effect when both roles are `OFF` |
++| `SENDSPIN_ENABLE_CONTINUOUS_SYNC` | The player role's resampler, whose table takes 128 KiB; no effect when the role is `OFF`. Off by default on ESP-IDF |
+ | `SENDSPIN_ENABLE_CONTROLLER` | Controller role |
+ | `SENDSPIN_ENABLE_METADATA` | Metadata role |
+ | `SENDSPIN_ENABLE_ARTWORK` | Artwork role |
+@@ -1532,10 +1533,11 @@ config.message_trace = [](const SendspinTracedMessage& message) {
+ 
+ ### ESP-IDF (Kconfig)
+ 
+-Role flags are exposed via Kconfig under `Component config → sendspin-cpp`:
++Role flags are exposed via Kconfig under `Component config → sendspin-cpp`, with these defaults:
+ 
+ ```kconfig
+ CONFIG_SENDSPIN_ENABLE_PLAYER=y
++# CONFIG_SENDSPIN_ENABLE_CONTINUOUS_SYNC is not set
+ CONFIG_SENDSPIN_ENABLE_OPUS=y
+ CONFIG_SENDSPIN_ENABLE_CONTROLLER=y
+ CONFIG_SENDSPIN_ENABLE_METADATA=y
+diff --git a/docs/internals.md b/docs/internals.md
+index 173d414f9aa6719ad4b5e54acc874f321fd6b38d..801786f2288c9f11d7a89b8cc256e4f9246eca6f 100644
+--- a/docs/internals.md
++++ b/docs/internals.md
+@@ -6,7 +6,7 @@ This document maps how the library's parts work together: which threads exist, h
+ 
+ Each role class uses the pimpl pattern. The public header (`include/sendspin/<role>_role.h`) exposes the protocol types, the listener interface, and a thin role class holding `std::unique_ptr<Impl> impl_`; all private state and thread management live in `src/<role>_role_impl.h` and the role's `.cpp`. `SendspinClient` is a `friend` of each role class so it can dispatch into `impl_`. Internal references below use the `Impl` qualification (e.g. `PlayerRole::Impl::drain_events()`).
+ 
+-Roles are disabled at build time through two cooperating mechanisms. `cmake/sources.cmake` keeps a source list per role, so a disabled role's translation units are never compiled and its dependencies are never required; `#ifdef SENDSPIN_ENABLE_<ROLE>` guards in `include/sendspin/client.h`, `src/client.cpp` and `src/client_dispatch.cpp` (the protocol task's tick and message dispatch) remove the members, accessors, and dispatch branches that must name the role's type. The split exists because CMake cannot gate individual declarations, and `#ifdef` around whole files would still put the codec headers on the include path. On ESP-IDF the codec dependencies are gated by `idf_component.yml`'s Kconfig rules alone, because ESP-IDF collects `REQUIRES` before `sdkconfig` is loaded. Opus is a third gate, inside the player and source roles: `SENDSPIN_ENABLE_OPUS` (a CMake option on host, on ESP-IDF a Kconfig entry that depends on the player or the source role, on by default) decides whether micro-opus is fetched, required and linked. The source's Opus encoder (`src/source_encoder_opus.cpp`) is a source list of its own (`SENDSPIN_SOURCE_OPUS_SOURCES`). The decoder shares its translation unit with FLAC and PCM, so `src/decoder.h` and `src/decoder.cpp` guard its Opus include, state and branches, and `src/player_role.cpp` derives one constexpr from the macro to refuse opus formats; `src/source_role.cpp` likewise derives one to refuse an `OPUS` `SourceRoleConfig`, and `src/source_task.cpp` guards the encoder's construction. No other file under `src/` references the macro. The plaintext message trace (`SendspinClientConfig::message_trace`) is a fourth gate, `SENDSPIN_ENABLE_MESSAGE_TRACE`: a host-only CMake option, off by default, with no Kconfig entry. Each connection owns a `MessageTracer` (`src/message_trace.h`) that the protocol task calls when a cleartext text frame is received or sent, when a transport message is decrypted and reassembled, and as each frame is encrypted (`NoiseTransport::encrypt_in_place()`, which every encrypted send goes through).
++Roles are disabled at build time through two cooperating mechanisms. `cmake/sources.cmake` keeps a source list per role, so a disabled role's translation units are never compiled and its dependencies are never required; `#ifdef SENDSPIN_ENABLE_<ROLE>` guards in `include/sendspin/client.h`, `src/client.cpp` and `src/client_dispatch.cpp` (the protocol task's tick and message dispatch) remove the members, accessors, and dispatch branches that must name the role's type. The split exists because CMake cannot gate individual declarations, and `#ifdef` around whole files would still put the codec headers on the include path. On ESP-IDF the codec dependencies are gated by `idf_component.yml`'s Kconfig rules alone, because ESP-IDF collects `REQUIRES` before `sdkconfig` is loaded. Opus is a third gate, inside the player and source roles: `SENDSPIN_ENABLE_OPUS` (a CMake option on host, on ESP-IDF a Kconfig entry that depends on the player or the source role, on by default) decides whether micro-opus is fetched, required and linked. The source's Opus encoder (`src/source_encoder_opus.cpp`) is a source list of its own (`SENDSPIN_SOURCE_OPUS_SOURCES`). The decoder shares its translation unit with FLAC and PCM, so `src/decoder.h` and `src/decoder.cpp` guard its Opus include, state and branches, and `src/player_role.cpp` derives one constexpr from the macro to refuse opus formats; `src/source_role.cpp` likewise derives one to refuse an `OPUS` `SourceRoleConfig`, and `src/source_task.cpp` guards the encoder's construction. No other file under `src/` references the macro. The player role's resampler (`src/fractional_resampler.cpp`), whose table is a cost in flash, is a fourth gate, `SENDSPIN_ENABLE_CONTINUOUS_SYNC` (a CMake option on host, on by default; on ESP-IDF a Kconfig entry that depends on the player role, off by default): a source list of its own (`SENDSPIN_CONTINUOUS_SYNC_SOURCES`). The plaintext message trace (`SendspinClientConfig::message_trace`) is a fifth gate, `SENDSPIN_ENABLE_MESSAGE_TRACE`: a host-only CMake option, off by default, with no Kconfig entry. Each connection owns a `MessageTracer` (`src/message_trace.h`) that the protocol task calls when a cleartext text frame is received or sent, when a transport message is decrypted and reassembled, and as each frame is encrypted (`NoiseTransport::encrypt_in_place()`, which every encrypted send goes through).
+ 
+ Adding a role therefore means: a `SENDSPIN_<ROLE>_SOURCES` list in `cmake/sources.cmake`, the guarded member, accessor, and dispatch branches in `client.h`, `client.cpp` and `client_dispatch.cpp`, and any heavy dependency kept behind the role's private headers. A role-private header such as `src/decoder.h`, which pulls in the codec headers, may only be reached from the role's own sources or a guarded include in `client.cpp` or `client_dispatch.cpp`; public role headers stay codec-free because core files such as `src/protocol_messages.h` include them unconditionally.
+ 
+diff --git a/src/fractional_resampler.cpp b/src/fractional_resampler.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a676ab3c2f1d6dc14ce4597e3c4f86a96f3dce21
+--- /dev/null
++++ b/src/fractional_resampler.cpp
+@@ -0,0 +1,341 @@
++// Copyright 2026 Sendspin Contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "fractional_resampler.h"
++
++#include "audio_utils.h"
++#include "platform/compiler.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++#include <utility>
++
++namespace sendspin {
++
++// ============================================================================
++// Kernel table
++// ============================================================================
++
++static constexpr size_t TAPS = FractionalResampler::TAPS;
++/// Input frames before and after the one an output frame lies on or behind
++static constexpr size_t LOOK_BACK = TAPS / 2 - 1;
++static constexpr size_t LOOK_AHEAD = TAPS / 2;
++
++/// Phases in the table, between which the taps are interpolated. With this many, the error of that
++/// stays below what the window lets through.
++static constexpr uint32_t PHASE_BITS = 9;
++static constexpr size_t PHASES = 1U << PHASE_BITS;
++static constexpr uint32_t FRACTION_BITS = 32 - PHASE_BITS;  // Of a phase, below the table's
++
++/// Shape of the Kaiser window: side lobes near -100 dB, for which TAPS leave a passband to 0.9 of
++/// the Nyquist frequency
++static constexpr double KAISER_BETA = 10.0;
++
++using KernelRow = std::array<float, TAPS>;
++using Kernel = std::array<KernelRow, PHASES + 1>;
++
++/// @brief sin(pi x) for x from 0 to 1/2; std::sin() is not constexpr
++static constexpr double sin_pi(double x) {
++    constexpr int LAST_POWER = 25;  // Of the series, by when it is exact to a double
++    const double angle = std::numbers::pi * x;
++    double term = angle;
++    double sum = term;
++    for (int power = 3; power <= LAST_POWER; power += 2) {
++        term *= -angle * angle / (power * (power - 1));
++        sum += term;
++    }
++    return sum;
++}
++
++/// @brief Modified Bessel function I0 of 2 sqrt(x), which has a series in x itself
++static constexpr double bessel_i0_of_2_sqrt(double x) {
++    constexpr int TERMS = 30;  // Exact to a double at KAISER_BETA
++    double term = 1.0;
++    double sum = term;
++    for (int k = 1; k <= TERMS; ++k) {
++        term *= x / (k * k);
++        sum += term;
++    }
++    return sum;
++}
++
++/// @brief The taps for an output frame `row` / PHASES past its input frame: a sinc that cuts off at
++/// the Nyquist frequency, so that at row 0 every tap but one is 0 and that one is 1
++static constexpr KernelRow make_kernel_row(size_t row) {
++    const double phase = static_cast<double>(row) / PHASES;
++    // Of the phase, from the half of the range sin_pi() takes: exactly 0 at a phase of 0 and of 1
++    const double sine = sin_pi(std::min(phase, 1.0 - phase));
++    std::array<double, TAPS> taps{};
++    double sum = 0.0;
++    for (size_t tap = 0; tap < TAPS; ++tap) {
++        const double distance = static_cast<double>(tap) - static_cast<double>(LOOK_BACK) - phase;
++        double sinc = 1.0;
++        if (distance != 0.0) {
++            sinc = (tap % 2 == LOOK_BACK % 2 ? -sine : sine) / (std::numbers::pi * distance);
++        }
++        const double position = distance / LOOK_AHEAD;
++        const double window = bessel_i0_of_2_sqrt(KAISER_BETA * KAISER_BETA / 4.0 *
++                                                  std::max(0.0, 1.0 - position * position));
++        taps[tap] = sinc * window;
++        sum += taps[tap];
++    }
++    // The same level at every phase, which also scales the window to 1
++    KernelRow kernel_row{};
++    for (size_t tap = 0; tap < TAPS; ++tap) {
++        kernel_row[tap] = static_cast<float>(taps[tap] / sum);
++    }
++    return kernel_row;
++}
++
++/// A constant of its own per row, as Clang limits the steps it takes to compute one
++template <size_t ROW>
++static constexpr KernelRow KERNEL_ROW = make_kernel_row(ROW);
++
++template <size_t... ROWS>
++static constexpr Kernel make_kernel(std::index_sequence<ROWS...> /*rows*/) {
++    return {KERNEL_ROW<ROWS>...};
++}
++
++/// Computed by the compiler, so it takes flash on an MCU and no RAM. One row past PHASES, for the
++/// phases after the last of them to be interpolated toward.
++static constexpr Kernel KERNEL = make_kernel(std::make_index_sequence<PHASES + 1>{});
++
++// ============================================================================
++// Static helpers
++// ============================================================================
++
++static constexpr uint64_t ONE_FRAME = 1ULL << 32;  // Unit of Registers::phase
++static constexpr double PPM = 1e-6;
++static constexpr float Q31_FULL_SCALE = 2147483648.0F;
++static constexpr uint32_t DITHER_SEED = 0x9E3779B9;  // Any but 0, which the generator never leaves
++
++/// @brief The sample `phase` past the one at LOOK_BACK in `window`, in the window's unit
++static float interpolate(const int32_t* window, uint32_t phase) {
++    // Sums side by side: a float addition takes several cycles, and has to wait for the one before
++    // it in the same sum.
++    constexpr size_t LANES = 4;
++    const uint32_t row = phase >> FRACTION_BITS;
++    const float* taps = KERNEL[row].data();
++    const float* next_taps = KERNEL[row + 1].data();
++    std::array<float, LANES> sums{};
++    std::array<float, LANES> next_sums{};
++    for (size_t tap = 0; tap < TAPS; tap += LANES) {
++        for (size_t lane = 0; lane < LANES; ++lane) {
++            const auto sample = static_cast<float>(window[tap + lane]);
++            sums[lane] += sample * taps[tap + lane];
++            next_sums[lane] += sample * next_taps[tap + lane];
++        }
++    }
++    const float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
++    const float next_sum = (next_sums[0] + next_sums[1]) + (next_sums[2] + next_sums[3]);
++    constexpr uint32_t ONE_PHASE = 1U << FRACTION_BITS;
++    constexpr float PHASE_SCALE = 1.0F / ONE_PHASE;
++    const float fraction = static_cast<float>(phase & (ONE_PHASE - 1)) * PHASE_SCALE;
++    return sum + (next_sum - sum) * fraction;
++}
++
++/// @brief The difference of two uniform random numbers: triangular, from -1 to 1
++static float triangular_dither(uint32_t& random) {
++    // Marsaglia's xorshift, which goes through every number but 0 before it repeats
++    constexpr uint32_t SHIFTS[] = {13, 17, 5};
++    random ^= random << SHIFTS[0];
++    random ^= random >> SHIFTS[1];
++    random ^= random << SHIFTS[2];
++    constexpr uint32_t HALF_BITS = 16;
++    constexpr float SCALE = 1.0F / (1U << HALF_BITS);
++    const auto first = static_cast<int32_t>(random >> HALF_BITS);
++    const auto second = static_cast<int32_t>(random & ((1U << HALF_BITS) - 1));
++    return static_cast<float>(first - second) * SCALE;
++}
++
++// ============================================================================
++// Public API
++// ============================================================================
++
++void FractionalResampler::configure(uint8_t channels, uint8_t bits_per_sample) {
++    this->channels_ = channels;
++    this->bytes_per_sample_ = bits_per_sample / 8;
++    this->output_scale_ = 1.0F / static_cast<float>(1U << (32 - bits_per_sample));
++    this->registers_ = {};
++    this->registers_.random = DITHER_SEED;
++    this->reset();
++}
++
++void FractionalResampler::reset() {
++    this->window_ = {};
++    this->registers_.silent.fill(TAPS);
++    this->registers_.phase = 0;
++    this->registers_.ahead = 0;
++    this->registers_.padding = 0;
++    this->registers_.counted_frames = 0;
++}
++
++SS_HOT FractionalResampler::Progress FractionalResampler::process(std::span<const uint8_t> in,
++                                                                  std::span<uint8_t> out,
++                                                                  double rate_ppm) {
++    const size_t frame_bytes = static_cast<size_t>(this->channels_) * this->bytes_per_sample_;
++    const auto frames_in = static_cast<uint32_t>(in.size() / frame_bytes);
++    const auto frames_out = static_cast<uint32_t>(out.size() / frame_bytes);
++    // From one output frame to the next, in input frames
++    const auto step = static_cast<uint64_t>(std::llround(ONE_FRAME / (1.0 + rate_ppm * PPM)));
++
++    this->drop_padding();
++    Registers& registers = this->registers_;
++    Progress progress{0, 0};
++    while (true) {
++        if (registers.ahead <= LOOK_AHEAD) {
++            if (progress.frames_consumed == frames_in) {
++                break;
++            }
++            this->take(&in[progress.frames_consumed * frame_bytes]);
++            ++progress.frames_consumed;
++        } else {
++            if (progress.frames_written == frames_out) {
++                break;
++            }
++            this->write(&out[progress.frames_written * frame_bytes]);
++            ++progress.frames_written;
++            const uint64_t position = registers.phase + step;
++            registers.phase = static_cast<uint32_t>(position);
++            registers.ahead -= static_cast<uint8_t>(position / ONE_FRAME);
++        }
++    }
++    return progress;
++}
++
++uint32_t FractionalResampler::flush(std::span<uint8_t> out) {
++    const size_t frame_bytes = static_cast<size_t>(this->channels_) * this->bytes_per_sample_;
++    const auto frames_out = static_cast<uint32_t>(out.size() / frame_bytes);
++    Registers& registers = this->registers_;
++    // What is left at the end is less than half a frame, or half a frame too much
++    const int unwritten = registers.phase < ONE_FRAME / 2 ? 0 : 1;
++    uint32_t frames_written = 0;
++    while (registers.ahead - registers.padding > unwritten) {
++        if (registers.ahead <= LOOK_AHEAD) {
++            this->take(nullptr);
++            ++registers.padding;
++        } else {
++            if (frames_written == frames_out) {
++                return frames_written;
++            }
++            this->write(&out[frames_written * frame_bytes]);
++            ++frames_written;
++            --registers.ahead;
++        }
++    }
++    return frames_written;
++}
++
++double FractionalResampler::held_frames() const {
++    return static_cast<double>(this->registers_.ahead - this->registers_.padding) -
++           static_cast<double>(this->registers_.phase) / ONE_FRAME;
++}
++
++void FractionalResampler::save(State& state) const {
++    state = {};
++    for (size_t channel = 0; channel < this->channels_; ++channel) {
++        std::copy_n(&this->window_[channel][this->oldest_], TAPS, state.history[channel].begin());
++    }
++    state.registers = this->registers_;
++}
++
++void FractionalResampler::restore(const State& state) {
++    for (size_t channel = 0; channel < this->channels_; ++channel) {
++        // The second half is only read from what take() puts there from now on.
++        std::copy_n(state.history[channel].begin(), TAPS, this->window_[channel].begin());
++    }
++    this->oldest_ = 0;
++    const uint32_t clipped_samples = this->registers_.clipped_samples;
++    const uint32_t written_since = this->registers_.frames_written - state.registers.frames_written;
++    this->registers_ = state.registers;
++    this->registers_.clipped_samples = clipped_samples;
++    // Of what was written since, only the audio held at the time is sure to be written again.
++    const auto held = static_cast<uint32_t>(std::max(std::lround(this->held_frames()), 0L));
++    this->registers_.counted_frames =
++        std::min(std::max(this->registers_.counted_frames, written_since), held);
++}
++
++// ============================================================================
++// Private methods
++// ============================================================================
++
++SS_HOT void FractionalResampler::take(const uint8_t* frame) {
++    for (size_t channel = 0; channel < this->channels_; ++channel) {
++        // The last one, where take() or restore() put it
++        int32_t sample = this->window_[channel][this->oldest_ + TAPS - 1];
++        if (frame != nullptr) {
++            sample = unpack_audio_sample_to_q31(frame + channel * this->bytes_per_sample_,
++                                                this->bytes_per_sample_);
++        }
++        this->window_[channel][this->oldest_] = sample;
++        this->window_[channel][this->oldest_ + TAPS] = sample;
++        uint8_t& silent = this->registers_.silent[channel];
++        silent = sample == 0 ? static_cast<uint8_t>(std::min<size_t>(silent + 1, TAPS)) : 0;
++    }
++    this->oldest_ = (this->oldest_ + 1) % TAPS;
++    ++this->registers_.ahead;
++}
++
++void FractionalResampler::drop_padding() {
++    // It took the place of the oldest frames, which no output needs any more: there is as much of
++    // it as frames have to follow before the next one is written.
++    Registers& registers = this->registers_;
++    this->oldest_ = (this->oldest_ + TAPS - registers.padding) % TAPS;
++    registers.ahead -= registers.padding;
++    for (uint8_t& silent : registers.silent) {
++        silent -= std::min(silent, registers.padding);
++    }
++    registers.padding = 0;
++}
++
++SS_HOT void FractionalResampler::write(uint8_t* frame) {
++    for (size_t channel = 0; channel < this->channels_; ++channel) {
++        const int32_t* window = &this->window_[channel][this->oldest_];
++        int32_t sample = window[LOOK_BACK];
++        if (this->registers_.phase != 0 && this->registers_.silent[channel] < TAPS) {
++            sample = this->round_with_dither(interpolate(window, this->registers_.phase));
++        }
++        pack_q31_as_audio_sample(sample, frame + channel * this->bytes_per_sample_,
++                                 this->bytes_per_sample_);
++    }
++    ++this->registers_.frames_written;
++    this->registers_.counted_frames -= this->registers_.counted_frames > 0 ? 1 : 0;
++}
++
++SS_HOT int32_t FractionalResampler::round_with_dither(float sample) {
++    const float dither = triangular_dither(this->registers_.random);
++    const uint32_t unused_bits = 32 - 8U * this->bytes_per_sample_;
++    const int32_t top = INT32_MAX >> unused_bits;
++    const int32_t bottom = -top - 1;
++    int64_t rounded = sample < 0.0F ? INT64_MIN : INT64_MAX;
++    if (sample >= -Q31_FULL_SCALE && sample < Q31_FULL_SCALE) {
++        // Only what is left past the decimal point is rounded with the dither: next to the whole
++        // sample, a float has no bits for it at 24 bits.
++        const float scaled = sample * this->output_scale_;
++        const auto whole = static_cast<int32_t>(scaled);
++        const float rest = scaled - static_cast<float>(whole) + dither;
++        // Half a step to round to the nearest, and two that are taken off again to make it
++        // positive, as the conversion rounds toward 0
++        constexpr float TO_NEAREST = 2.5F;
++        rounded = int64_t{whole} + static_cast<int32_t>(rest + TO_NEAREST) - 2;
++    }
++    const auto result = static_cast<int32_t>(std::clamp<int64_t>(rounded, bottom, top));
++    if (result != rounded && this->registers_.counted_frames == 0) {
++        ++this->registers_.clipped_samples;
++    }
++    return result * (1 << unused_bits);
++}
++
++}  // namespace sendspin
+diff --git a/src/fractional_resampler.h b/src/fractional_resampler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6738b7327f38a6af551e3eacaa14de29439798e
+--- /dev/null
++++ b/src/fractional_resampler.h
+@@ -0,0 +1,156 @@
++// Copyright 2026 Sendspin Contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++/// @file fractional_resampler.h
++/// @brief Plays PCM faster or slower by parts per million, moving it by fractions of a sample
++
++#pragma once
++
++#include "protocol_messages.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++namespace sendspin {
++
++/**
++ * @brief Stretches or shortens PCM by a rate close to 1 without inserting or dropping a frame
++ *
++ * Every output frame is read from between the input frames with a windowed sinc of TAPS taps, the
++ * same position for every channel. The filter needs TAPS / 2 frames past the one it writes, so it
++ * takes that many in before it writes the first; that one is the first frame taken in, and nothing
++ * is added in front of it. The rest comes out with flush().
++ *
++ * What leaves the filter is rounded to the output's resolution with triangular dither. Two cases
++ * need no rounding and come out exact, without dither: a frame that lies on an input frame, as
++ * every frame does until the first rate other than 0, and digital silence.
++ *
++ * Usage:
++ * 1. Call configure() at the start of a stream
++ * 2. Call process() with each piece of audio, and with what it did not consume again
++ * 3. Subtract held_frames() from the audio taken in to know what has been played
++ * 4. Call flush() at the end of the stream, and flush() and reset() before a frame that does not
++ *    continue it
++ *
++ * No call allocates.
++ *
++ * @code
++ * FractionalResampler resampler;
++ * resampler.configure(2, 16);
++ * auto progress = resampler.process(decoded, output, 12.5);
++ * write(output, progress.frames_written);
++ * write(output, resampler.flush(output));
++ * @endcode
++ */
++class FractionalResampler {
++public:
++    /// Input frames each output frame is made of
++    static constexpr size_t TAPS = 64;
++
++    struct Progress {
++        uint32_t frames_consumed;
++        uint32_t frames_written;
++    };
++
++    /// All of a State but the audio
++    struct Registers {
++        // Struct fields
++        // Per channel, how many of the latest samples in a row are 0, up to TAPS
++        std::array<uint8_t, MAX_AUDIO_CHANNELS> silent{};
++
++        // 32-bit fields
++        uint32_t phase{0};  // Where the next output frame lies past its input frame, in 2^-32 frame
++        uint32_t random{0};  // Dither generator, which each sample of each channel takes one from
++        uint32_t clipped_samples{0};
++        uint32_t frames_written{0};
++        uint32_t counted_frames{0};  // Of the next ones, how many clipped_samples has already
++
++        // 8-bit fields
++        uint8_t ahead{0};    // Frames taken in from that input frame on
++        uint8_t padding{0};  // Of those, repeats of the last frame that flush() put after it
++    };
++
++    /// What save() keeps: everything the further output depends on. Channels not in use are zero.
++    struct State {
++        std::array<std::array<int32_t, TAPS>, MAX_AUDIO_CHANNELS> history{};  // Q31, oldest first
++        Registers registers{};
++    };
++
++    /// @brief Starts a stream of 1 to MAX_AUDIO_CHANNELS interleaved channels, each sample
++    /// stored in 8, 16, 24 or 32 bits, signed and little-endian
++    void configure(uint8_t channels, uint8_t bits_per_sample);
++
++    /// @brief Drops the audio held; the next frame taken in is written first. Keeps
++    /// clipped_samples().
++    void reset();
++
++    /// @brief Plays `in` into `out`, which must not overlap, until one of them is used up
++    /// @param rate_ppm How many more frames to write than are taken in, in parts per million;
++    ///        negative for fewer. At most a few thousand either way.
++    Progress process(std::span<const uint8_t> in, std::span<uint8_t> out, double rate_ppm);
++
++    /// @brief Plays the audio held, at rate 0 and as if its last frame went on after it. Audio
++    /// taken in later continues it.
++    /// @return Frames written: held_frames() rounded, unless `out` is shorter. held_frames() is
++    ///         then what is left.
++    uint32_t flush(std::span<uint8_t> out);
++
++    /// @brief Audio taken in and not yet written, in input frames: 0 at the start, then about
++    /// TAPS / 2. After a flush() of all of it within half a frame of 0, as the last frame written
++    /// need not lie on the last one taken in.
++    double held_frames() const;
++
++    /// @brief Samples since configure() that were past full scale and are written at full scale.
++    /// One written again after restore() counts once, and the count never goes back.
++    uint32_t clipped_samples() const {
++        return this->registers_.clipped_samples;
++    }
++
++    /// @brief Stores in `state` what restore() needs to go on from here, so that audio processed
++    /// since can be processed again, or other audio in its place
++    void save(State& state) const;
++
++    /// @brief Goes on from `state`, saved since the last configure()
++    void restore(const State& state);
++
++private:
++    /// @brief Takes one frame in, or the last one again for nullptr
++    void take(const uint8_t* frame);
++
++    /// @brief Takes back what flush() put after the audio, so that more audio can follow it
++    void drop_padding();
++
++    /// @brief Writes the frame at the current position
++    void write(uint8_t* frame);
++
++    /// @brief Rounds a sample given in Q31 to the output's resolution
++    int32_t round_with_dither(float sample);
++
++    // Struct fields
++    /// Per channel, the last TAPS samples in Q31. Each is stored twice, TAPS apart, so that they
++    /// are in one piece from oldest_ on wherever that is.
++    std::array<std::array<int32_t, 2 * TAPS>, MAX_AUDIO_CHANNELS> window_{};
++    Registers registers_{};
++
++    // 32-bit fields
++    float output_scale_{0.0F};  // From Q31 to steps of the output's resolution
++
++    // 8-bit fields
++    uint8_t oldest_{0};  // Of window_, where the next sample goes
++    uint8_t channels_{0};
++    uint8_t bytes_per_sample_{0};
++};
++
++}  // namespace sendspin
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f0779129f9eb11ed0f1643efa6d3a3ad9369a048..d13d219ffc8b33fac57b94d7b9b6630b2c0664f2 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -86,6 +86,11 @@ if(SENDSPIN_ENABLE_MESSAGE_TRACE)
+     target_sources(sendspin_tests PRIVATE test_message_trace.cpp)
+ endif()
+ 
++# Built only with the filter it tests.
++if(SENDSPIN_ENABLE_PLAYER AND SENDSPIN_ENABLE_CONTINUOUS_SYNC)
++    target_sources(sendspin_tests PRIVATE test_fractional_resampler.cpp)
++endif()
++
+ # test_client_lifecycle.cpp compiles with -fno-access-control and names the private members it
+ # reaches, and why, in its comments.
+ set_source_files_properties(test_client_lifecycle.cpp PROPERTIES COMPILE_OPTIONS -fno-access-control)
+diff --git a/tests/README.md b/tests/README.md
+index 29c5a18120b1db8b1841570fd5c704c480fab2ae..ac4d2a209819065d2d6fa4b4ccc5e73eb05a9326 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -99,6 +99,9 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
+   write, a stream/clear with from_timestamp, and chunks decoded and written piece by piece.
+ - `test_correction_rate.cpp`: `CorrectionRate`: the drift, the dead band, how an error is closed and
+   what a hard sync stops.
++- `test_fractional_resampler.cpp`: `FractionalResampler`: passband, spurs and level computed from its
++  output, dither, silence and clipping, and that no frame is lost however the audio is cut up,
++  flushed or taken back. Built only with `SENDSPIN_ENABLE_CONTINUOUS_SYNC`.
+ - `test_sink_clock.cpp`: `SinkClock` and the soft sync it steers against a simulated audio output:
+   its jitter, drift, latency changes and restarts.
+ - `test_output_gaps.cpp`: `OutputGaps`: a silence the output's reports show counts as one underrun,
+diff --git a/tests/test_fractional_resampler.cpp b/tests/test_fractional_resampler.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e7525e6accdd985badfc9e7124900f11179d9b2
+--- /dev/null
++++ b/tests/test_fractional_resampler.cpp
+@@ -0,0 +1,783 @@
++// Copyright 2026 Sendspin Contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Unit tests for FractionalResampler: what it does to the sound, computed from its output, and that
++// no frame is lost, added or moved.
++
++#include "audio_utils.h"
++#include "fractional_resampler.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <cmath>
++#include <complex>
++#include <cstddef>
++#include <cstdint>
++#include <numbers>
++#include <numeric>
++#include <random>
++#include <span>
++#include <string>
++#include <vector>
++
++using sendspin::FractionalResampler;
++
++namespace {
++
++using Complex = std::complex<double>;
++using Samples = std::vector<int32_t>;  // Interleaved, in steps of the format's resolution
++
++constexpr double PI = std::numbers::pi;
++constexpr auto TAPS = static_cast<int>(FractionalResampler::TAPS);
++/// Table phases times two: the filter interpolates between them, and is furthest off halfway
++constexpr uint32_t PHASES = 2 * 512;
++constexpr uint32_t PHASE_STEP = (1ULL << 32) / PHASES;
++
++struct Format {
++    uint8_t channels;
++    uint8_t bits;
++
++    size_t frame_bytes() const {
++        return static_cast<size_t>(this->channels) * this->bits / 8;
++    }
++    double full_scale() const {
++        return std::ldexp(1.0, this->bits - 1);
++    }
++};
++
++int32_t to_sample(double value, const Format& format) {
++    return static_cast<int32_t>(
++        std::clamp(std::round(value), -format.full_scale(), format.full_scale() - 1.0));
++}
++
++std::vector<uint8_t> encode(const Samples& samples, const Format& format) {
++    const size_t bytes = format.bits / 8;
++    std::vector<uint8_t> data(samples.size() * bytes);
++    for (size_t i = 0; i < samples.size(); ++i) {
++        const auto q31 = static_cast<int32_t>(static_cast<uint32_t>(samples[i])
++                                              << (32 - format.bits));
++        sendspin::pack_q31_as_audio_sample(q31, &data[i * bytes], bytes);
++    }
++    return data;
++}
++
++Samples decode(std::span<const uint8_t> data, const Format& format) {
++    const size_t bytes = format.bits / 8;
++    Samples samples(data.size() / bytes);
++    for (size_t i = 0; i < samples.size(); ++i) {
++        samples[i] = sendspin::unpack_audio_sample_to_q31(&data[i * bytes], bytes) >>
++                     (32 - format.bits);
++    }
++    return samples;
++}
++
++/// Plays all of `in` in one piece.
++Samples play(FractionalResampler& resampler, const Format& format, const Samples& in, double ppm) {
++    const std::vector<uint8_t> data = encode(in, format);
++    // Room for a rate of up to 1% and the audio held from before
++    std::vector<uint8_t> out(data.size() + data.size() / 100 + TAPS * format.frame_bytes());
++    out.resize(out.size() - out.size() % format.frame_bytes());
++    const FractionalResampler::Progress progress = resampler.process(data, out, ppm);
++    EXPECT_EQ(progress.frames_consumed, in.size() / format.channels);
++    out.resize(progress.frames_written * format.frame_bytes());
++    return decode(out, format);
++}
++
++Samples flush(FractionalResampler& resampler, const Format& format) {
++    std::vector<uint8_t> out(TAPS * format.frame_bytes());
++    out.resize(resampler.flush(out) * format.frame_bytes());
++    return decode(out, format);
++}
++
++/// Plays all of `in` and what is held after it.
++Samples play_to_end(FractionalResampler& resampler, const Format& format, const Samples& in,
++                    double ppm) {
++    Samples out = play(resampler, format, in, ppm);
++    const Samples end = flush(resampler, format);
++    out.insert(out.end(), end.begin(), end.end());
++    return out;
++}
++
++/// Random samples over the whole range, its ends included
++Samples noise(size_t count, const Format& format, uint32_t seed = 1) {
++    std::mt19937 random(seed);
++    Samples samples(count);
++    for (int32_t& sample : samples) {
++        const double value = (random() / 2147483648.0 - 1.0) * format.full_scale() * 1.1;
++        sample = to_sample(value, format);
++    }
++    return samples;
++}
++
++/// Switches the dither off: a generator at 0 stays there and gives no dither.
++void stop_dither(FractionalResampler& resampler) {
++    FractionalResampler::State state;
++    resampler.save(state);
++    state.registers.random = 0;
++    resampler.restore(state);
++}
++
++double to_db(double ratio) {
++    return 20.0 * std::log10(ratio);
++}
++
++/// Response of the filter to exp(i w n) for each of `cycles` (w / 2 pi), at a fixed `phase`,
++/// relative to the exact exp(i w (n + phase)).
++std::vector<Complex> relative_response(uint32_t phase, std::span<const double> cycles) {
++    constexpr Format FORMAT{1, 32};
++    constexpr int IMPULSE_AT = TAPS;
++    constexpr double AMPLITUDE = 1 << 30;
++
++    FractionalResampler resampler;
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    FractionalResampler::State state;
++    resampler.save(state);
++    state.registers.phase = phase;
++    state.registers.random = 0;
++    resampler.restore(state);
++
++    Samples in(3 * TAPS);
++    in[IMPULSE_AT] = static_cast<int32_t>(AMPLITUDE);
++    const Samples out = play(resampler, FORMAT, in, 0.0);
++
++    std::vector<Complex> responses;
++    for (const double cycle : cycles) {
++        Complex sum;
++        for (size_t n = 0; n < out.size(); ++n) {
++            if (out[n] != 0) {
++                sum += out[n] / AMPLITUDE *
++                       std::polar(1.0, 2.0 * PI * cycle * (IMPULSE_AT - static_cast<double>(n)));
++            }
++        }
++        responses.push_back(sum * std::polar(1.0, -2.0 * PI * cycle * phase / 4294967296.0));
++    }
++    return responses;
++}
++
++double max_ripple_db(double rate, double to_hz) {
++    constexpr int POINTS = 100;
++    std::vector<double> cycles;
++    for (int i = 0; i <= POINTS; ++i) {
++        cycles.push_back(to_hz * i / POINTS / rate);
++    }
++    double ripple = 0.0;
++    for (uint32_t i = 0; i < PHASES; ++i) {
++        for (const Complex& response : relative_response(i * PHASE_STEP, cycles)) {
++            ripple = std::max(ripple, std::abs(to_db(std::abs(response))));
++        }
++    }
++    return ripple;
++}
++
++double kaiser(double position, double beta) {
++    const auto bessel_i0 = [](double x) {
++        double sum = 1.0;
++        double term = 1.0;
++        for (int k = 1; term > sum * 1e-17; ++k) {
++            term *= (x / (2 * k)) * (x / (2 * k));
++            sum += term;
++        }
++        return sum;
++    };
++    return bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - position * position))) / bessel_i0(beta);
++}
++
++void fft(std::vector<Complex>& data) {
++    const size_t size = data.size();
++    for (size_t i = 1, reversed = 0; i < size; ++i) {
++        size_t bit = size / 2;
++        for (; (reversed & bit) != 0; bit /= 2) {
++            reversed ^= bit;
++        }
++        reversed |= bit;
++        if (i < reversed) {
++            std::swap(data[i], data[reversed]);
++        }
++    }
++    for (size_t half = 1; half < size; half *= 2) {
++        std::vector<Complex> twiddles(half);
++        for (size_t i = 0; i < half; ++i) {
++            twiddles[i] = std::polar(1.0, -PI * static_cast<double>(i) / static_cast<double>(half));
++        }
++        for (size_t start = 0; start < size; start += 2 * half) {
++            for (size_t i = start; i < start + half; ++i) {
++                const Complex odd = data[i + half] * twiddles[i - start];
++                data[i + half] = data[i] - odd;
++                data[i] += odd;
++            }
++        }
++    }
++}
++
++struct Spectrum {
++    double tone_dbfs;
++    double spur_dbfs;  // The highest beside the tone
++};
++
++/// Spectrum of a full scale tone resampled at `ppm`, the tone at the frequency it should have then.
++Spectrum resampled_tone(double rate, double tone_hz, double ppm, uint8_t bits) {
++    constexpr size_t SIZE = 1 << 16;
++    constexpr double BETA = 20.0;  // Side lobes below -150 dB
++    constexpr int MAIN_LOBE_BINS = 8;
++    const Format format{1, bits};
++
++    Samples in(SIZE + SIZE / 100 + 2 * TAPS);
++    for (size_t n = 0; n < in.size(); ++n) {
++        in[n] = to_sample(
++            std::sin(2.0 * PI * tone_hz / rate * static_cast<double>(n)) * (format.full_scale() - 1),
++            format);
++    }
++    FractionalResampler resampler;
++    resampler.configure(format.channels, format.bits);
++    const Samples out = play(resampler, format, in, ppm);
++    if (out.size() < SIZE + TAPS) {
++        ADD_FAILURE() << "only " << out.size() << " frames";
++        return {0.0, 0.0};
++    }
++
++    std::vector<Complex> data(SIZE);
++    double gain = 0.0;
++    const double tone = tone_hz / rate / (1.0 + ppm * 1e-6);
++    Complex tone_sum;
++    for (size_t n = 0; n < SIZE; ++n) {
++        const double window = kaiser(2.0 * static_cast<double>(n) / SIZE - 1.0, BETA);
++        // The first frames are made of the silence before them too.
++        data[n] = out[n + TAPS] / format.full_scale() * window;
++        tone_sum += data[n] * std::polar(1.0, -2.0 * PI * tone * static_cast<double>(n));
++        gain += window / 2.0;
++    }
++    fft(data);
++    double spur = 0.0;
++    for (size_t bin = 0; bin <= SIZE / 2; ++bin) {
++        if (std::abs(static_cast<double>(bin) - tone * SIZE) > MAIN_LOBE_BINS) {
++            spur = std::max(spur, std::abs(data[bin]));
++        }
++    }
++    return {to_db(std::abs(tone_sum) / gain), to_db(spur / gain)};
++}
++
++void expect_a_clean_tone(double rate, double tone_hz) {
++    for (const double ppm : {5.0, 300.0, 4500.0, -4500.0}) {
++        for (const uint8_t bits : {16, 24}) {
++            const Spectrum spectrum = resampled_tone(rate, tone_hz, ppm, bits);
++            EXPECT_LE(spectrum.spur_dbfs, -98.0) << ppm << " ppm, " << int{bits} << " bits";
++            EXPECT_LE(std::abs(spectrum.tone_dbfs), 0.1) << ppm << " ppm, " << int{bits} << " bits";
++        }
++    }
++}
++
++}  // namespace
++
++// The response is a function of frequency over sample rate, so 44.1 kHz is the harder of the two:
++// 20 kHz is closer to its Nyquist frequency.
++TEST(FractionalResampler, ThePassbandIsFlatAtEveryPhaseAt44100) {
++    EXPECT_LE(max_ripple_db(44100, 20000), 0.1);
++}
++
++TEST(FractionalResampler, ThePassbandIsFlatAtEveryPhaseAt48000) {
++    EXPECT_LE(max_ripple_db(48000, 20000), 0.1);
++}
++
++// A tone is modulated by whatever its gain or its position is off by from phase to phase. At a few
++// ppm that is so slow that a spectrum shows it as part of the tone, so it is bounded here, at every
++// phase: a spur cannot be higher than the largest error.
++TEST(FractionalResampler, EveryPhaseMovesAToneByExactlyThatMuch) {
++    const std::vector<double> cycles = {1000.0 / 44100, 15000.0 / 44100, 1000.0 / 48000,
++                                        15000.0 / 48000};
++    double worst = 0.0;
++    for (uint32_t i = 0; i < PHASES; ++i) {
++        for (const Complex& response : relative_response(i * PHASE_STEP, cycles)) {
++            worst = std::max(worst, std::abs(response - 1.0));
++        }
++    }
++    EXPECT_LE(to_db(worst), -98.0);
++}
++
++// A full scale tone keeps its level, at the frequency the rate moves it to, and nothing is added
++// beside it. Each takes about a second under the sanitizers, for 8 spectra of 65536 frames.
++TEST(FractionalResampler, A1kHzToneStaysCleanAt44100) {
++    expect_a_clean_tone(44100, 1000);
++}
++
++TEST(FractionalResampler, A15kHzToneStaysCleanAt44100) {
++    expect_a_clean_tone(44100, 15000);
++}
++
++TEST(FractionalResampler, A1kHzToneStaysCleanAt48000) {
++    expect_a_clean_tone(48000, 1000);
++}
++
++TEST(FractionalResampler, A15kHzToneStaysCleanAt48000) {
++    expect_a_clean_tone(48000, 15000);
++}
++
++// The rate is how many more frames come out than went in, to the nearest frame.
++TEST(FractionalResampler, TheRateSetsTheNumberOfFrames) {
++    struct Row {
++        double ppm;
++        uint32_t frames;  // Of 200000
++    };
++    constexpr Format FORMAT{1, 16};
++    const Samples in(200000);
++    for (const Row& row : {Row{0, 200000}, Row{7.5, 200001}, Row{-7.5, 199999}, Row{300, 200060},
++                           Row{-300, 199940}, Row{4500, 200900}, Row{-4500, 199100}}) {
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        const size_t frames =
++            play_to_end(resampler, FORMAT, in, row.ppm).size();
++        EXPECT_EQ(frames, row.frames) << row.ppm << " ppm";
++    }
++}
++
++// Whatever the rate, the first frame written is the first taken in.
++TEST(FractionalResampler, TheFirstFrameInIsTheFirstOut) {
++    constexpr Format FORMAT{1, 24};
++    Samples in(100);
++    in[0] = 4000000;
++    for (const double ppm : {0.0, 300.0, -4500.0}) {
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        const Samples out = play(resampler, FORMAT, in, ppm);
++        ASSERT_FALSE(out.empty());
++        EXPECT_EQ(out[0], in[0]) << ppm << " ppm";
++        EXPECT_LT(std::abs(out[1]), in[0] / 50) << ppm << " ppm";
++    }
++}
++
++// A player that needs no correction plays the stream bit for bit, to its last frame.
++TEST(FractionalResampler, RateZeroChangesNothing) {
++    for (const Format format : {Format{2, 8}, Format{1, 16}, Format{2, 16}, Format{2, 24},
++                                Format{8, 24}, Format{2, 32}}) {
++        for (const size_t frames : {0, 1, 31, 32, 33, 34, 1000}) {
++            FractionalResampler resampler;
++            resampler.configure(format.channels, format.bits);
++            const Samples in = noise(frames * format.channels, format);
++            const Samples out = play_to_end(resampler, format, in, 0.0);
++            EXPECT_EQ(out, in) << frames << " frames of " << int{format.channels} << " channels, "
++                               << int{format.bits} << " bits";
++            EXPECT_EQ(resampler.clipped_samples(), 0U);
++        }
++    }
++}
++
++// What was taken in, less what is held, is where the next output frame lies in the input.
++TEST(FractionalResampler, HeldFramesIsTheAudioNotYetPlayed) {
++    constexpr Format FORMAT{2, 16};
++    constexpr double PPM = -4500.0;
++    FractionalResampler resampler;
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    EXPECT_EQ(resampler.held_frames(), 0.0);
++
++    double taken = 0.0;
++    double written = 0.0;
++    for (int piece = 0; piece < 1000; ++piece) {
++        const Samples in = noise(7 * FORMAT.channels, FORMAT);
++        written += static_cast<double>(play(resampler, FORMAT, in, PPM).size()) / FORMAT.channels;
++        taken += 7.0;
++        ASSERT_NEAR(taken - resampler.held_frames(), written / (1.0 + PPM * 1e-6), 1e-5)
++            << "piece " << piece;
++        ASSERT_LE(resampler.held_frames(), TAPS / 2);
++    }
++}
++
++// flush() plays the end of the audio as if its last frame went on, so that the end is not bent
++// toward a silence that need not follow, in one call or several.
++TEST(FractionalResampler, AFlushPlaysWhatIsHeld) {
++    constexpr Format FORMAT{2, 16};
++    const Samples in = noise(500 * FORMAT.channels, FORMAT);
++    const std::span<const int32_t> last_frame = std::span(in).last(FORMAT.channels);
++    Samples held_on;
++    for (size_t frame = 0; frame < TAPS; ++frame) {
++        held_on.insert(held_on.end(), last_frame.begin(), last_frame.end());
++    }
++
++    // Also of so little audio that none of it is written yet
++    for (const size_t frames : {1, 10, 32, 34, 500}) {
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        stop_dither(resampler);
++        const Samples audio(in.end() - static_cast<ptrdiff_t>(frames * FORMAT.channels), in.end());
++        // Leaves the position between two frames once it has written some.
++        play(resampler, FORMAT, audio, 300.0);
++        FractionalResampler::State before_end;
++        resampler.save(before_end);
++        const double held = resampler.held_frames();
++        const Samples end = flush(resampler, FORMAT);
++        EXPECT_EQ(end.size() / FORMAT.channels, std::round(held)) << frames << " frames";
++        EXPECT_TRUE(flush(resampler, FORMAT).empty());
++        EXPECT_EQ(resampler.held_frames(), held - std::round(held));
++
++        resampler.restore(before_end);
++        Samples expected = play(resampler, FORMAT, held_on, 0.0);
++        expected.resize(end.size());
++        EXPECT_EQ(end, expected) << frames << " frames";
++
++        // In pieces, for an output with little room
++        resampler.restore(before_end);
++        Samples pieces;
++        std::vector<uint8_t> room(5 * FORMAT.frame_bytes());
++        while (const uint32_t written = resampler.flush(room)) {
++            const Samples piece =
++                decode(std::span(room).first(written * FORMAT.frame_bytes()), FORMAT);
++            pieces.insert(pieces.end(), piece.begin(), piece.end());
++        }
++        EXPECT_EQ(end, pieces) << frames << " frames";
++    }
++}
++
++// Audio that comes after a flush, of all that was held or of a part, goes on at the position where
++// that stopped, as if it had been there before: nothing of what the flush put after the end is
++// played.
++TEST(FractionalResampler, AudioAfterAFlushContinuesIt) {
++    constexpr Format FORMAT{2, 16};
++    // Silent around the flush, but for less than the filter's length: long enough for the frames
++    // the flush added to be taken for the rest of it
++    Samples before = noise(500 * FORMAT.channels, FORMAT);
++    std::fill(before.end() - ptrdiff_t{20} * FORMAT.channels, before.end(), 0);
++    Samples after = noise(500 * FORMAT.channels, FORMAT, 2);
++    std::fill_n(after.begin(), ptrdiff_t{40} * FORMAT.channels, 0);
++    for (const size_t flushed : {0, 1, 6, 31, 32}) {
++        for (const bool restored : {false, true}) {
++            FractionalResampler resampler;
++            resampler.configure(FORMAT.channels, FORMAT.bits);
++            stop_dither(resampler);
++            play(resampler, FORMAT, before, 300.0);
++            FractionalResampler::State end;
++            resampler.save(end);
++            const double held = resampler.held_frames();
++
++            std::vector<uint8_t> room(flushed * FORMAT.frame_bytes());
++            const size_t written = resampler.flush(room);
++            ASSERT_EQ(written, std::min(flushed, static_cast<size_t>(std::round(held))));
++            EXPECT_EQ(resampler.held_frames(), held - static_cast<double>(written));
++            if (restored) {
++                FractionalResampler::State during_flush;
++                resampler.save(during_flush);
++                play(resampler, FORMAT, before, 300.0);
++                resampler.restore(during_flush);
++            }
++            const Samples continued = play_to_end(resampler, FORMAT, after, 0.0);
++
++            resampler.restore(end);
++            const Samples expected = play_to_end(resampler, FORMAT, after, 0.0);
++            ASSERT_EQ(continued.size(), expected.size() - written * FORMAT.channels);
++            EXPECT_TRUE(std::equal(continued.begin(), continued.end(),
++                                   expected.begin() +
++                                       static_cast<ptrdiff_t>(written * FORMAT.channels)))
++                << flushed << " frames flushed" << (restored ? ", restored" : "");
++        }
++    }
++}
++
++// After reset() the audio starts as it does after configure(), with nothing left of what was played
++// before, all of it or not. The count of the stream's clipped samples stays.
++TEST(FractionalResampler, NothingIsLeftOfTheAudioBeforeAReset) {
++    constexpr Format FORMAT{2, 24};
++    const Samples before = noise(500 * FORMAT.channels, FORMAT, 2);
++    const Samples in = noise(500 * FORMAT.channels, FORMAT);
++    FractionalResampler fresh;
++    fresh.configure(FORMAT.channels, FORMAT.bits);
++    stop_dither(fresh);
++    const Samples expected = play_to_end(fresh, FORMAT, in, 300.0);
++
++    for (const bool flushed : {false, true}) {
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        stop_dither(resampler);
++        play(resampler, FORMAT, before, 300.0);
++        if (flushed) {
++            flush(resampler, FORMAT);
++        }
++        const uint32_t clipped = resampler.clipped_samples();
++        EXPECT_GT(clipped, 0U);
++        resampler.reset();
++        EXPECT_EQ(resampler.held_frames(), 0.0);
++        EXPECT_EQ(resampler.clipped_samples(), clipped);
++        EXPECT_EQ(play_to_end(resampler, FORMAT, in, 300.0), expected)
++            << (flushed ? "flushed before" : "not flushed before");
++    }
++}
++
++// Each channel comes out as it does alone, whatever plays beside it.
++TEST(FractionalResampler, ChannelsDoNotReachIntoEachOther) {
++    constexpr Format ALL{8, 24};
++    constexpr Format ONE{1, 24};
++    const Samples in = noise(2000 * ALL.channels, ALL);
++    FractionalResampler resampler;
++    resampler.configure(ALL.channels, ALL.bits);
++    stop_dither(resampler);
++    const Samples out = play_to_end(resampler, ALL, in, -300.0);
++    for (size_t channel = 0; channel < ALL.channels; ++channel) {
++        const auto of_channel = [channel](const Samples& samples) {
++            Samples result;
++            for (size_t i = channel; i < samples.size(); i += ALL.channels) {
++                result.push_back(samples[i]);
++            }
++            return result;
++        };
++        resampler.configure(ONE.channels, ONE.bits);
++        stop_dither(resampler);
++        EXPECT_EQ(of_channel(out), play_to_end(resampler, ONE, of_channel(in), -300.0))
++            << "channel " << channel;
++    }
++}
++
++// Both channels are read at the same position, so the same signal stays the same in both; only
++// the dither differs, and it is not the same for both.
++TEST(FractionalResampler, EveryChannelIsMovedAlike) {
++    constexpr Format FORMAT{2, 16};
++    Samples in = noise(20000 * FORMAT.channels, FORMAT);
++    for (size_t i = 0; i < in.size(); i += 2) {
++        in[i] /= 4;
++        in[i + 1] = in[i];
++    }
++    for (const bool dither : {false, true}) {
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        if (!dither) {
++            stop_dither(resampler);
++        }
++        const Samples out = play(resampler, FORMAT, in, 300.0);
++        int different = 0;
++        int largest = 0;
++        for (size_t i = 0; i < out.size(); i += 2) {
++            different += out[i] != out[i + 1] ? 1 : 0;
++            largest = std::max(largest, std::abs(out[i] - out[i + 1]));
++        }
++        if (dither) {
++            EXPECT_GT(different, 5000);
++            EXPECT_LE(largest, 2);
++        } else {
++            EXPECT_EQ(different, 0);
++        }
++    }
++}
++
++// Between two frames the output is rounded with triangular dither of its own resolution: the error
++// of a sample has the variance of three roundings, 1/4, whatever the signal is, and the next
++// sample's says nothing about it. It averages 0. At 24 bits a loud sample is off before it is
++// rounded, as a float ends half a step below it, but by as much up at one level as down at the
++// opposite one.
++TEST(FractionalResampler, TheDitherIsTriangularAtTheOutputsResolution) {
++    constexpr int FRAMES = 50000;
++    for (const uint8_t bits : {8, 16, 24}) {
++        const Format format{2, bits};
++        for (const double level : {std::min(1000.0, format.full_scale() / 32),
++                                   format.full_scale() * 0.7}) {
++            double offset = 0.0;
++            for (const int32_t signal : {to_sample(level, format), to_sample(-level, format)}) {
++                FractionalResampler resampler;
++                resampler.configure(format.channels, format.bits);
++                FractionalResampler::State state;
++                resampler.save(state);
++                state.registers.phase = 1U << 31;
++                resampler.restore(state);
++                const Samples out = play(resampler, format, Samples(FRAMES * 2, signal), 0.0);
++
++                std::vector<double> errors(out.begin() + 2 * TAPS, out.end());
++                const auto count = static_cast<double>(errors.size());
++                const double mean =
++                    std::accumulate(errors.begin(), errors.end(), 0.0) / count - signal;
++                double variance = 0.0;
++                double next_channel = 0.0;
++                double next_frame = 0.0;
++                for (double& error : errors) {
++                    error -= signal + mean;
++                    variance += error * error / count;
++                }
++                for (size_t i = 0; i + 2 < errors.size(); ++i) {
++                    next_channel += errors[i] * errors[i + 1] / count;
++                    next_frame += errors[i] * errors[i + 2] / count;
++                }
++                const std::string name =
++                    std::to_string(signal) + " at " + std::to_string(bits) + " bits";
++                EXPECT_NEAR(variance, 0.25, 0.01) << name;
++                EXPECT_NEAR(next_channel, 0.0, 0.005) << name;
++                EXPECT_NEAR(next_frame, 0.0, 0.005) << name;
++                if (level < format.full_scale() / 2 || bits <= 16) {
++                    EXPECT_NEAR(mean, 0.0, 0.01) << name;
++                }
++                offset += mean / 2.0;
++            }
++            EXPECT_NEAR(offset, 0.0, 0.01) << level << " at " << int{bits} << " bits";
++        }
++    }
++}
++
++// Digital silence has no dither, once nothing before it is left in the filter, also beside a channel
++// that plays.
++TEST(FractionalResampler, SilenceStaysSilent) {
++    constexpr Format FORMAT{2, 16};
++    FractionalResampler resampler;
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    const Samples silence(5000 * FORMAT.channels);
++    const Samples start = play(resampler, FORMAT, silence, 300.0);
++    ASSERT_GT(start.size(), 9000U);
++    EXPECT_EQ(start, Samples(start.size()));
++
++    const Samples loud = noise(500 * FORMAT.channels, FORMAT);
++    play(resampler, FORMAT, loud, 300.0);
++    const Samples end = play(resampler, FORMAT, silence, 300.0);
++    ASSERT_GT(end.size(), 9000U);
++    EXPECT_NE(end[0], 0);
++    EXPECT_TRUE(std::all_of(end.begin() + 2 * TAPS, end.end(), [](int32_t s) { return s == 0; }));
++
++    Samples left_only = noise(5000 * FORMAT.channels, FORMAT);
++    for (size_t i = 1; i < left_only.size(); i += 2) {
++        left_only[i] = 0;
++    }
++    const Samples beside = play(resampler, FORMAT, left_only, 300.0);
++    ASSERT_GT(beside.size(), 9000U);
++    for (size_t i = 1; i < beside.size(); i += 2) {
++        ASSERT_EQ(beside[i], 0) << "sample " << i;
++    }
++}
++
++// A full scale square goes past full scale between its samples. It is cut off there and counted,
++// and never wraps to the other end.
++TEST(FractionalResampler, WhatIsPastFullScaleIsCutOffAndCounted) {
++    for (const uint8_t bits : {8, 16, 24, 32}) {
++        const Format format{1, bits};
++        const double top = format.full_scale() - 1.0;
++        const double bottom = -format.full_scale();
++        Samples loud(48000);
++        Samples quiet(loud.size());
++        for (size_t n = 0; n < loud.size(); ++n) {
++            // A multiple of 4, so that the quarter is exact
++            loud[n] = to_sample(n / 24 % 2 == 0 ? top - 3.0 : bottom, format);
++            quiet[n] = loud[n] / 4;
++        }
++        FractionalResampler loud_resampler;
++        loud_resampler.configure(format.channels, format.bits);
++        FractionalResampler quiet_resampler;
++        quiet_resampler.configure(format.channels, format.bits);
++        const Samples out = play(loud_resampler, format, loud, 4500.0);
++        const Samples reference = play(quiet_resampler, format, quiet, 4500.0);
++        EXPECT_EQ(quiet_resampler.clipped_samples(), 0U);
++
++        // Off by up to 1.5 steps from rounding with dither, four times that for the quarter, and by
++        // the arithmetic.
++        const double tolerance = std::max(8.0, format.full_scale() * 1e-6);
++        uint32_t surely_past = 0;
++        uint32_t maybe_past = 0;
++        for (size_t n = 0; n < out.size(); ++n) {
++            const double exact = 4.0 * reference[n];
++            ASSERT_NEAR(out[n], std::clamp(exact, bottom, top), tolerance)
++                << "sample " << n << ", " << int{bits} << " bits";
++            surely_past += exact > top + tolerance || exact < bottom - tolerance ? 1 : 0;
++            maybe_past += exact > top - tolerance || exact < bottom + tolerance ? 1 : 0;
++        }
++        EXPECT_GT(surely_past, 1000U);
++        EXPECT_GE(loud_resampler.clipped_samples(), surely_past);
++        EXPECT_LE(loud_resampler.clipped_samples(), maybe_past);
++        loud_resampler.configure(format.channels, format.bits);
++        EXPECT_EQ(loud_resampler.clipped_samples(), 0U);
++    }
++}
++
++// The output does not depend on how the audio is cut up, nor on how much room there is for it.
++TEST(FractionalResampler, PiecesOfAnySizeGiveTheSameOutput) {
++    constexpr Format FORMAT{2, 24};
++    for (const double ppm : {300.0, -4500.0}) {
++        const Samples in = noise(20000 * FORMAT.channels, FORMAT);
++        FractionalResampler resampler;
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        const Samples in_one_piece = play_to_end(resampler, FORMAT, in, ppm);
++        ASSERT_GT(in_one_piece.size(), 19000U * FORMAT.channels);
++
++        resampler.configure(FORMAT.channels, FORMAT.bits);
++        const std::vector<uint8_t> data = encode(in, FORMAT);
++        std::span<const uint8_t> left(data);
++        std::vector<uint8_t> out;
++        std::mt19937 random(3);
++        while (!left.empty()) {
++            const size_t in_bytes = std::min(random() % 100 * FORMAT.frame_bytes(), left.size());
++            std::vector<uint8_t> room(random() % 100 * FORMAT.frame_bytes());
++            const auto progress = resampler.process(left.first(in_bytes), room, ppm);
++            left = left.subspan(progress.frames_consumed * FORMAT.frame_bytes());
++            room.resize(progress.frames_written * FORMAT.frame_bytes());
++            out.insert(out.end(), room.begin(), room.end());
++        }
++        Samples in_pieces = decode(out, FORMAT);
++        const Samples end = flush(resampler, FORMAT);
++        in_pieces.insert(in_pieces.end(), end.begin(), end.end());
++        EXPECT_EQ(in_pieces, in_one_piece) << ppm << " ppm";
++    }
++}
++
++// Going back to a saved state and playing the same audio again gives the same output, dither
++// included, whatever was played in between.
++TEST(FractionalResampler, ARestoredStatePlaysOnTheSame) {
++    constexpr Format FORMAT{2, 16};
++    FractionalResampler resampler;
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    // Clips, and leaves the window's oldest frame in the middle of its storage.
++    play(resampler, FORMAT, noise(1001 * FORMAT.channels, FORMAT), 300.0);
++    FractionalResampler::State state;
++    resampler.save(state);
++    const double held = resampler.held_frames();
++
++    const Samples in = noise(1000 * FORMAT.channels, FORMAT, 2);
++    const Samples continued = play_to_end(resampler, FORMAT, in, -300.0);
++    play(resampler, FORMAT, noise(500 * FORMAT.channels, FORMAT, 3), 4500.0);
++
++    resampler.restore(state);
++    EXPECT_EQ(resampler.held_frames(), held);
++    EXPECT_EQ(play_to_end(resampler, FORMAT, in, -300.0), continued);
++}
++
++// Audio held at the time of the saved state is written again after going back to it. What of it had
++// been written before counts once, however often that happens, and the count never goes back.
++TEST(FractionalResampler, ASampleWrittenAgainIsCountedOnce) {
++    constexpr Format FORMAT{2, 16};
++    const Samples before = noise(1001 * FORMAT.channels, FORMAT);
++    const Samples in = noise(1000 * FORMAT.channels, FORMAT, 2);
++    FractionalResampler resampler;
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    play(resampler, FORMAT, before, 300.0);
++    FractionalResampler::State state;
++    resampler.save(state);
++    const uint32_t clipped = resampler.clipped_samples();
++    play_to_end(resampler, FORMAT, in, 300.0);
++    const uint32_t clipped_at_end = resampler.clipped_samples();
++    ASSERT_GT(clipped_at_end, clipped);
++
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    play(resampler, FORMAT, before, 300.0);
++    // As many frames taken in put as many of those held out, all of them the first time.
++    for (const size_t frames : {31, 0, 7, 20}) {
++        SCOPED_TRACE(frames);
++        play(resampler, FORMAT, Samples(in.begin(), in.begin() + frames * FORMAT.channels), 300.0);
++        const uint32_t so_far = resampler.clipped_samples();
++        EXPECT_GT(so_far, clipped);
++        resampler.restore(state);
++        EXPECT_EQ(resampler.clipped_samples(), so_far);
++        // Another one saved before all of them were written again
++        play(resampler, FORMAT, {}, 300.0);
++        resampler.save(state);
++    }
++    play_to_end(resampler, FORMAT, in, 300.0);
++    EXPECT_EQ(resampler.clipped_samples(), clipped_at_end);
++
++    // What was taken in since is not sure to come again, so whatever comes counts.
++    resampler.configure(FORMAT.channels, FORMAT.bits);
++    play(resampler, FORMAT, before, 300.0);
++    resampler.save(state);
++    play(resampler, FORMAT, in, 300.0);
++    const uint32_t so_far = resampler.clipped_samples();
++    resampler.restore(state);
++    play(resampler, FORMAT, in, 300.0);
++    EXPECT_GT(resampler.clipped_samples() - so_far, (so_far - clipped) / 2);
++}

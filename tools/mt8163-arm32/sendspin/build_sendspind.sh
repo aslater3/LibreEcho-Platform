@@ -41,9 +41,33 @@ declare -A TREE=(
 for name in "${!TREE[@]}"; do
   [[ -d "${TREE[$name]}" && ! -L "${TREE[$name]}" ]] || fail "missing pinned Sendspin source $name: ${TREE[$name]}"
 done
-# The player relies on the downstream SDK lifecycle patches (typed stream end).
-grep -q 'STREAM_END_NATURAL' "${TREE[sdk]}/src/player_role_impl.h" ||
+# The player relies on the downstream SDK patches.
+sdk_api="${TREE[sdk]}/include/sendspin/player_role.h"
+grep -q 'SendspinStreamEndReason' "$sdk_api" ||
   fail "Sendspin SDK is not patched (0001-stream-end-reason.patch missing)"
+for symbol in on_stream_boundary notify_audio_dropped; do
+  grep -q "$symbol" "$sdk_api" ||
+    fail "Sendspin SDK is not patched (0002-stream-clear-boundary.patch missing: no $symbol)"
+done
+grep -q 'set_required_lead_time_ms' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0003-runtime-required-lead.patch missing)"
+grep -q 'time_burst_min_interval_ms' "${TREE[sdk]}/include/sendspin/config.h" ||
+  fail "Sendspin SDK is not patched (0008-time-burst-min-interval.patch missing)"
+grep -q 'PlayerSyncStats' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0004-sync-stats.patch missing)"
+sdk_sync="${TREE[sdk]}/src/sync_task.cpp"
+grep -q 'gap_step_frames' "$sdk_sync" ||
+  fail "Sendspin SDK is not patched (0009-start-silence.patch missing)"
+grep -q 'wait_for_report' "$sdk_sync" ||
+  fail "Sendspin SDK is not patched (0005-start-alignment.patch missing)"
+grep -qs 'FractionalResampler' "${TREE[sdk]}/src/fractional_resampler.h" ||
+  fail "Sendspin SDK is not patched (0006-fractional-resampler.patch missing)"
+grep -q 'set_soft_sync_method' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0007-continuous-soft-sync.patch missing)"
+grep -q 'stepped()' "${TREE[sdk]}/src/sink_clock.h" ||
+  fail "Sendspin SDK is not patched (0010-output-latency-steps.patch missing)"
+grep -q 'read_cut_name' "${TREE[sdk]}/src/protocol.cpp" ||
+  fail "Sendspin SDK is not patched (0011-older-servers.patch missing)"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/libreecho-sendspind.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -64,7 +88,7 @@ cmake -S "$UI_SOURCE/src/adapter/sendspin" -B "$work/build" \
   -DCMAKE_TOOLCHAIN_FILE="$work/armhf.cmake" -DCMAKE_BUILD_TYPE=Release \
   -DSENDSPIN_SDK_DIR="${TREE[sdk]}" -DSENDSPIN_ARDUINOJSON_DIR="${TREE[arduinojson]}" \
   -DSENDSPIN_MICRO_FLAC_DIR="${TREE[micro-flac]}" -DSENDSPIN_IXWEBSOCKET_DIR="${TREE[ixwebsocket]}" \
-  -DSENDSPIN_NOISE_C_DIR="${TREE[noise-c]}"
+  -DSENDSPIN_NOISE_C_DIR="${TREE[noise-c]}" -DSENDSPIN_ENABLE_SOURCE=OFF
 cmake --build "$work/build" --target sendspind -j "$JOBS"
 
 mkdir -p "$OUT"

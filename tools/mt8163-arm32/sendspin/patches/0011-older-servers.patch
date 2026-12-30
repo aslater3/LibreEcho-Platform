@@ -1,0 +1,410 @@
+diff --git a/docs/conventions.md b/docs/conventions.md
+index e97747367a1f3014228ab3fa2a46398862c14cdd..7a03450f02d210aeac4d0c0b77673c05a6a55460 100644
+--- a/docs/conventions.md
++++ b/docs/conventions.md
+@@ -134,7 +134,9 @@ checklists in `.claude/skills/` apply these standards to a diff.
+ 
+ - Validation fails closed and uniformly. A malformed or missing required field
+   rejects the whole enclosing object; do not silently default, clamp, or
+-  repair spec-invalid values. Log what was rejected and why.
++  repair spec-invalid values (except what `src/protocol.cpp` tolerates from
++  servers before aiosendspin 11.0.0, a deviation from the spec). Log what was
++  rejected and why.
+ - Sibling fields of the same object are validated to the same standard. If one
+   field rejects on bad input, all of them do.
+ - Use the shared parsing helpers in `src/protocol.cpp` (for example
+@@ -190,7 +192,8 @@ checklists in `.claude/skills/` apply these standards to a diff.
+   (`InlineText`, `InlineVector`, `EnumSet`, `std::array`), or viewed
+   (`std::span`, `std::string_view`) when it is configuration fixed from
+   `add_*()`, and text from a peer is bounded where it is parsed: read in
+-  place, or refused past its cap. A log line prints peer text through
++  place, or refused past its cap (a server or group name is cut instead, for
++  servers before aiosendspin 11.0.0). A log line prints peer text through
+   `log_peer_text()`, which escapes it: at `PEER_TEXT_LOG_BYTES` for text no
+   field bounds (a type, a reason, an unrecognized value), at its holder's
+   `capacity()` for a field bounded at parse (a name, a psk_id), and at
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index d7606649a86247950bf65c5884a89b5edd10ed60..5db6525dad0da55ca110efc17967cca56c6be3c3 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -307,7 +307,8 @@ and U+007F) or two (U+0080-U+009F), but it escapes nothing. Before you use one:
+   off, or check every redirect target the same way.
+ 
+ `ServerInformation::server_id`, `GroupState::group_id` and the `server_id` the pairing callbacks
+-pass are not free text: the library takes each only as 43 base64url characters.
++pass are not free text: the library takes each only as 43 base64url characters. `group_id` is
++empty instead when the server sent its id in another form, as one before aiosendspin 11.0.0 does.
+ 
+ The library's own log lines print a server's text bounded and escaped: a C0 control, DEL or a byte
+ outside well-formed UTF-8 as `\xHH`, a C1 control as `\u00HH`. Other UTF-8 characters are kept,
+diff --git a/docs/internals.md b/docs/internals.md
+index b9c7ddcc20c3c7f46b3f5ab5d888bc50a02cee3d..0382725e684075de0e09d4977da2a009ef9f3201 100644
+--- a/docs/internals.md
++++ b/docs/internals.md
+@@ -326,7 +326,7 @@ Protocol task: SendspinClient::protocol_tick()
+ 
+ Role-bound traffic reaches a role only from the admitted connection that owns it (`ConnectionManager::owns_role()`); ownership implies the role is active on that connection. The player and visualizer streams and the source's start also need the connection to declare `'playback'` (`carries_playback()` in `src/client_dispatch.cpp`); the artwork stream does not. Establishment and pairing traffic is handled for any managed connection (see [Handshake and Admission](#handshake-and-admission)).
+ 
+-A field value outside the fixed range or length limit its definition gives, in a message or role section the client parses, closes the connection through `ConnectionManager::close_on_malformed_message()`, with nothing in its message applied (messaging.md "Out-of-range values"). The parsers report it as `ParseOutcome::REJECTED`; a section for a role the connection does not own is not parsed, and one whose command the client does not offer is ignored whatever its values.
++A field value outside the fixed range or length limit its definition gives, in a message or role section the client parses, closes the connection through `ConnectionManager::close_on_malformed_message()`, with nothing in its message applied (messaging.md "Out-of-range values"). The parsers report it as `ParseOutcome::REJECTED`; a section for a role the connection does not own is not parsed, and one whose command the client does not offer is ignored whatever its values. As a deviation from the spec, for servers before aiosendspin 11.0.0, a server name or group name over its limit is cut instead (`read_cut_name()`).
+ 
+ | Message | Action on the protocol task |
+ |---------|------------------------------|
+@@ -335,7 +335,7 @@ A field value outside the fixed range or length limit its definition gives, in a
+ | `server/time` | Claims the connection's `client/time` frame in flight, dropping a reply that answers none, and feeds the measurement to the connection's own time burst |
+ | `server/state` | Writes the controller and color slots; the metadata role copies its kept text into its slot place (`MetadataRole::Impl::handle_server_state()`, see [Memory](#memory)). |
+ | `server/command` | Writes a `set_name` to `name_slot` when the connection takes it (`SendspinClient::takes_set_name()`), ignoring the client object unread otherwise; merges the one value a player command names into the player's `command_slot`, when the last `client/state` sent to the connection listed the command (`AdmittedEntry::player_commands_listed`; `set_output_delay` also only while `SendspinClient::withholds_paired_only_commands()` is false), ignoring the player object otherwise; the source object starts or ends the input stream (see [Source Stream Start and End](#source-stream-start-and-end)) |
+-| `group/update` | Merges into `group_slot`, from the primary admitted connection only; a `group_id` that is absent or not 43 base64url characters closes the connection, whichever connection sent it (`group_id_from_wire()`) |
++| `group/update` | Merges into `group_slot`, from the primary admitted connection only; a `group_id` that is absent or not a string closes the connection, whichever connection sent it. As a deviation from the spec, for servers before aiosendspin 11.0.0, a string that is not 43 base64url characters is merged as empty instead of closing it (`process_group_update_message()`) |
+ | `stream/start` | Player writes the codec header, numbered with the stream's ordinal, into an item it acquires from the inbound ring (a bounded wait) and appends it to the sync task's list, then writes its params slot and pushes STREAM_START; visualizer records the negotiated types, spectrum bin count and downbeat tracking, moves its boundary on for a new stream (below), writes the admitted stream to its start slot and pushes STREAM_START; one that updates the running stream keeps the listed and held frames (roles/visualizer/v1.md "Server -> Client: stream/start visualizer object"); artwork marks its stream active, discards the pending image of each channel whose configuration changed, and appends a marker naming those channels to its decode thread's list. A malformed `stream/start` (`ParseOutcome::IGNORED`) ends the stream of each role whose section it carried, as a `stream/end` naming them does |
+ | `stream/end` | Pushes a STREAM_END event for the player and the visualizer and writes the artwork role's to its display slot, signals the sync task with the ordinal the stream ended and releases its listed audio from the player's quota, recalls the visualizer's listed frames and moves its boundary on (`VisualizerRole::Impl::move_boundary()`, `recall_frames()`; every stream command but an updating `stream/start` and a `stream/clear` with `from_timestamp`, and `cleanup()`, do both, and the drain thread returns the frame it holds; see [Visualizer Stream Events](#visualizer-stream-events)), and appends a marker for every channel to the artwork decode thread's list |
+ | `stream/clear` | Visualizer moves its boundary on (see `stream/end`) and pushes STREAM_CLEAR; player signals the sync task, releases its listed audio from the player's quota and appends a clear marker, numbered as the signal was, to its list. With `from_timestamp`, each returns its listed items from the cut on and signals its consumer thread, which judges the item it holds; no event is pushed |
+diff --git a/include/sendspin/types.h b/include/sendspin/types.h
+index 47a9eb6ea078b7b60e5b6508511afcb51927c5f5..c29354a14383f932ea998ab11612de582fdbfa81 100644
+--- a/include/sendspin/types.h
++++ b/include/sendspin/types.h
+@@ -64,7 +64,8 @@ enum class SendspinPlaybackState : uint8_t {
+ /// group_state() documents.
+ struct GroupState {
+     std::optional<SendspinPlaybackState> playback_state{};
+-    /// 43 base64url characters
++    /// 43 base64url characters, or empty when the server sent its id in another form, as one before
++    /// aiosendspin 11.0.0 does
+     std::optional<std::string_view> group_id{};
+     /// At most 64 bytes in UTF-8, or empty when cleared; untrusted (docs/integration-guide.md
+     /// "Text from the server is untrusted")
+diff --git a/src/client.cpp b/src/client.cpp
+index c90ba5b099fca569188339b8dc3690ba83835fa6..224629d29c60b71eeae3888d5decd0ee87069324 100644
+--- a/src/client.cpp
++++ b/src/client.cpp
+@@ -1189,7 +1189,7 @@ void SendspinClient::drain_inbox() {
+             apply_group_update_deltas(&es.group_state, payload);
+ 
+             // Both texts are bounded at parse (IdText, ServerName), so they print whole. The id is
+-            // base64url (process_group_update_message() checks it), so only the name is escaped.
++            // base64url or empty (process_group_update_message()), so only the name is escaped.
+             const GroupState group = this->group_state();
+             const std::string_view id = group.group_id.value_or("");
+             const char* const state = group.playback_state.has_value()
+diff --git a/src/client_dispatch.cpp b/src/client_dispatch.cpp
+index 3befa25e6ea479b1fa92dd759fb98487e1589135..38ea1f5cc3d33e4e182750bb13ac57e6c613ceff 100644
+--- a/src/client_dispatch.cpp
++++ b/src/client_dispatch.cpp
+@@ -830,9 +830,9 @@ void SendspinClient::process_json_message(SendspinConnection& connection, const
+             GroupUpdateMessage group_msg;
+             if (!parsed.extract<process_group_update_message>(&group_msg)) {
+                 // messaging.md "group/update": a group_id that is absent or not 43 base64url
+-                // characters, like a group_name over its cap (messaging.md "Out-of-range values"),
+-                // is a protocol error the client MUST close the connection on, whichever connection
+-                // sent it.
++                // characters is a protocol error the client MUST close the connection on, whichever
++                // connection sent it. process_group_update_message() deliberately takes a string
++                // of another form as empty instead, for servers before aiosendspin 11.0.0.
+                 this->connection_manager_->close_on_malformed_message(conn);
+                 break;
+             }
+diff --git a/src/protocol.cpp b/src/protocol.cpp
+index e4a161305ee426d9722314dc3bee9e8a497328c4..554e3b7994de8986f6aa0aadabf65386ab250786 100644
+--- a/src/protocol.cpp
++++ b/src/protocol.cpp
+@@ -154,9 +154,23 @@ static ParseOutcome read_stream_roles(JsonVariantConst var, const char* type, St
+     return ParseOutcome::PARSED;
+ }
+ 
+-/// @brief Reads a friendly name into `out`, its control characters replaced: messaging.md
+-/// "server/hello", "server/command" and "group/update" make one plain text of at most
+-/// MAX_FRIENDLY_NAME_BYTES. `var` must hold a string.
++/// @brief Reads a server or group name into `out`, its control characters replaced, and cuts one
++/// over MAX_FRIENDLY_NAME_BYTES at a UTF-8 character boundary. `var` must hold a string.
++///
++/// messaging.md "Out-of-range values" has the client close the connection instead. Cut here because
++/// servers before aiosendspin 11.0.0 send longer names.
++/// @return false when it cut the name, for the caller to log.
++static bool read_cut_name(JsonVariantConst var, ServerName* out) {
++    const auto text = var.as<std::string_view>();
++    const auto kept = utf8_truncate(text, MAX_FRIENDLY_NAME_BYTES);
++    // Cut to the capacity, so it fits
++    (void)out->assign_plain_text(kept);
++    return kept.size() == text.size();
++}
++
++/// @brief Reads the name of a set_name into `out`, its control characters replaced: messaging.md
++/// "server/command" makes it plain text of at most MAX_FRIENDLY_NAME_BYTES. `var` must hold a
++/// string.
+ /// @return false (logged) when the name is longer, which closes the connection.
+ static bool read_friendly_name(JsonVariantConst var, const char* field, ServerName* out) {
+     if (!out->assign_plain_text(var.as<std::string_view>())) {
+@@ -504,8 +518,10 @@ ParseOutcome process_server_hello_message(JsonObject root, ServerHelloMessage* h
+         SS_LOGE(TAG, "Invalid server/hello message: missing name");
+         return ParseOutcome::IGNORED;
+     }
+-    if (!read_friendly_name(root["payload"]["name"], "server/hello name", &hello_msg->name) ||
+-        !languages_within_limits(root["payload"]["languages"])) {
++    if (!read_cut_name(root["payload"]["name"], &hello_msg->name)) {
++        SS_LOGW(TAG, "server/hello name is longer than %zu bytes; cut", MAX_FRIENDLY_NAME_BYTES);
++    }
++    if (!languages_within_limits(root["payload"]["languages"])) {
+         return ParseOutcome::REJECTED;
+     }
+ 
+@@ -642,20 +658,27 @@ bool process_group_update_message(JsonObject root, GroupUpdateMessage* group_msg
+         group_msg->group.playback_state = state;
+     }
+ 
++    // messaging.md "group/update" has the client close the connection on a group_id that is not 43
++    // base64url characters. Servers before aiosendspin 11.0.0 send a UUID, so another string is
++    // left empty, which also replaces the id merged from an earlier group/update.
++    const JsonVariantConst group_id_var = root["payload"]["group_id"];
+     IdText group_id{};
+-    if (!group_id_from_wire(root["payload"]["group_id"], &group_id)) {
+-        SS_LOGW(TAG, "Invalid group/update: group_id is absent or not 43 base64url characters; "
+-                     "closing connection");
+-        return false;
++    if (!group_id_from_wire(group_id_var, &group_id)) {
++        if (!group_id_var.is<const char*>()) {
++            SS_LOGW(TAG, "Invalid group/update: group_id is absent or not a string; "
++                         "closing connection");
++            return false;
++        }
++        SS_LOGD(TAG, "group/update group_id is not 43 base64url characters; taken as empty");
+     }
+     group_msg->group.group_id = group_id;
+ 
+     // Parse optional group_name; use empty string to signal clearing
+     JsonVariantConst group_name_var = root["payload"]["group_name"];
+     if (group_name_var.is<const char*>()) {
+-        if (!read_friendly_name(group_name_var, "group/update group_name",
+-                                &group_msg->group.group_name.emplace())) {
+-            return false;
++        if (!read_cut_name(group_name_var, &group_msg->group.group_name.emplace())) {
++            SS_LOGD(TAG, "group/update group_name is longer than %zu bytes; cut",
++                    MAX_FRIENDLY_NAME_BYTES);
+         }
+     } else if (!group_name_var.isUnbound() && group_name_var.isNull()) {
+         // Field set to null: use empty string to clear
+diff --git a/src/protocol_messages.h b/src/protocol_messages.h
+index 4515c4cc9f040a135e30c86ea78ab469416ff4d0..a2c2f1e050b06e17ba94abc32be624197f20f701 100644
+--- a/src/protocol_messages.h
++++ b/src/protocol_messages.h
+@@ -1111,8 +1111,9 @@ struct ServerActivateMessage {
+ };
+ 
+ /// @brief A parsed group/update delta: GroupState with its text held inline, which the public
+-/// object views. A field the message does not carry is nullopt, and an empty group_name clears the
+-/// field (the wire's null).
++/// object views. A field the message does not carry is nullopt. An empty group_name clears the
++/// field (the wire's null), and an empty group_id stands for one the server sent in another form
++/// than 43 base64url characters.
+ struct GroupUpdatePayload {
+     std::optional<SendspinPlaybackState> playback_state{};
+     std::optional<IdText> group_id{};
+@@ -1246,7 +1247,7 @@ void compute_time_exchange(const ServerTimeMessage& time_msg, int64_t client_sen
+ std::optional<int64_t> integer_from_wire(JsonVariantConst var);
+ 
+ /// @brief Reads the `group_id` member of a group/update into `out` (messaging.md "group/update":
+-/// 43 base64url characters, carried by every message)
++/// 43 base64url characters)
+ /// @return false, leaving `out` untouched, when the id is absent or not in that format
+ bool group_id_from_wire(JsonVariantConst var, IdText* out);
+ 
+diff --git a/tests/test_encrypted_lifecycle.cpp b/tests/test_encrypted_lifecycle.cpp
+index aa5dc14d17da6efa8c7251b7b51fd6870a93b330..3b7983177fb5914ed3dd6a6f0e85036870673a65 100644
+--- a/tests/test_encrypted_lifecycle.cpp
++++ b/tests/test_encrypted_lifecycle.cpp
+@@ -2953,7 +2953,9 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
+ // messaging.md "Out-of-range values": a message with a value outside its limit closes the
+ // connection (seen through accepts_app_sends(): the stand-in's is_connected() is always true), and
+ // nothing in it is applied, a server/state's metadata included, though its role takes it as the
+-// message is parsed. Each type has a Control row at its limit.
++// message is parsed. Each type has a Control row at its limit. A server or group name over its
++// limit is cut instead (Protocol.ServerAndGroupNamesAreCutToTheCap), and a group/update without a
++// string group_id closes too (messaging.md "group/update").
+ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothing) {
+     const auto state = [](int volume, const std::string& title) {
+         return R"({"type":"server/state","payload":{"controller":{"supported_commands":["play"],)"
+@@ -2978,6 +2980,8 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
+         return R"({"type":"server/hello","payload":{"name":")" + std::string(name_bytes, 'n') +
+                R"("}})";
+     };
++    const std::string no_group_id =
++        R"({"type":"group/update","payload":{"playback_state":"playing","group_name":"g"}})";
+     struct Row {
+         const char* what;
+         std::string json;
+@@ -2992,11 +2996,14 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
+         {"Control: server/command, volume 100", command(100), false, false},
+         {"server/command, volume 101", command(101), true, false},
+         {"Control: group/update, 64-byte group_name", group(MAX_FRIENDLY_NAME_BYTES), false, false},
+-        {"group/update, 65-byte group_name", group(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
++        {"Control: group/update, 65-byte group_name, cut", group(MAX_FRIENDLY_NAME_BYTES + 1),
++         false, false},
++        {"group/update without group_id", no_group_id, true, false},
+         {"Control: group/update not from the primary", group(MAX_FRIENDLY_NAME_BYTES), false,
+          false, false},
+-        {"group/update not from the primary, 65-byte group_name",
+-         group(MAX_FRIENDLY_NAME_BYTES + 1), true, false, false},
++        {"Control: group/update not from the primary, 65-byte group_name, cut",
++         group(MAX_FRIENDLY_NAME_BYTES + 1), false, false, false},
++        {"group/update not from the primary, without group_id", no_group_id, true, false, false},
+         {"Control: stream/end naming the player", stream("stream/end", R"(["player"])"), false,
+          false},
+         {"stream/end with no roles", stream("stream/end", "[]"), true, false},
+@@ -3004,7 +3011,13 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
+          false, false},
+         {"stream/clear with no roles", stream("stream/clear", "[]"), true, false},
+         {"Control: server/hello, 64-byte name", hello(MAX_FRIENDLY_NAME_BYTES), false, false},
+-        {"server/hello, 65-byte name", hello(MAX_FRIENDLY_NAME_BYTES + 1), true, false},
++        {"Control: server/hello, 65-byte name, cut", hello(MAX_FRIENDLY_NAME_BYTES + 1), false,
++         false},
++        // The message is checked for UTF-8 before any name is cut
++        {"server/hello, a long name with half a character at the cap",
++         R"({"type":"server/hello","payload":{"name":")" +
++             std::string(MAX_FRIENDLY_NAME_BYTES - 1, 'n') + "\xC3" + R"(n"}})",
++         true, false},
+     };
+     for (const Row& row : rows) {
+         SCOPED_TRACE(row.what);
+@@ -3019,6 +3032,10 @@ TEST(EncryptedLifecycle, AMessageWithAValueOutsideItsLimitClosesAndAppliesNothin
+         pump_for(bundle.client_ref(), 20);
+         EXPECT_EQ(conn.accepts_app_sends(), !row.closes);
+         EXPECT_EQ(bundle.listener.updates, row.state_applied ? 1 : 0);
++        if (row.closes) {
++            EXPECT_FALSE(bundle.client_ref().group_state().playback_state.has_value())
++                << "a message that closes the connection was applied";
++        }
+         if (!row.admitted) {
+             EXPECT_FALSE(bundle.client_ref().group_state().group_name.has_value())
+                 << "a group/update not from the primary was merged";
+@@ -3084,6 +3101,11 @@ TEST(EncryptedLifecycle, GroupUpdateReachesTheListenerAsDeltaAndMergedState) {
+          R"("playback_state":"stopped","group_id":")" + second + R"(","group_name":null)",
+          {STOPPED, second, ""},
+          {STOPPED, second, ""}},
++        // A server before aiosendspin 11.0.0: the id it replaces must not stand
++        {"an id of another form empties the id",
++         R"("group_id":"3f2504e0-4f89-41d3-9a0c-0305e82c3301","group_name":"Office")",
++         {std::nullopt, "", "Office"},
++         {STOPPED, "", "Office"}},
+     };
+     for (const Row& row : rows) {
+         SCOPED_TRACE(row.what);
+diff --git a/tests/test_protocol.cpp b/tests/test_protocol.cpp
+index c66e53f62741aeef3aea54d111355d6a7dd3fc2c..72fbadf6263c48c291d91944b511cd2146dc609d 100644
+--- a/tests/test_protocol.cpp
++++ b/tests/test_protocol.cpp
+@@ -1103,8 +1103,7 @@ TEST(Protocol, GroupUpdatePlaybackStateValidation) {
+     }
+ }
+ 
+-// messaging.md "group/update": a group_id is 43 base64url characters, and every message carries
+-// it; any other value, or none, is a protocol error.
++// messaging.md "group/update": a group_id is 43 base64url characters; no other value is one.
+ TEST(Protocol, GroupIdIsKeptOrRejected) {
+     struct Row {
+         const char* what;
+@@ -1133,6 +1132,88 @@ TEST(Protocol, GroupIdIsKeptOrRejected) {
+     }
+ }
+ 
++// A group_id string in another form, the UUID servers before aiosendspin 11.0.0 send among them,
++// is left empty and the rest of the message applies. Without a string group_id the message is a
++// protocol error, as messaging.md "group/update" has it.
++TEST(Protocol, GroupUpdateTakesAGroupIdOfAnotherFormAsEmpty) {
++    const std::string conforming = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
++    const auto id = [](const std::string& text) { return R"("group_id":")" + text + R"(",)"; };
++    struct Row {
++        const char* what;
++        std::string member;  // the payload's group_id member and its comma, empty when absent
++        std::optional<std::string> taken;  // nullopt: the message closes the connection
++    };
++    const Row rows[] = {
++        {"Control: 43 base64url characters", id(conforming), conforming},
++        {"a UUID", id("3f2504e0-4f89-41d3-9a0c-0305e82c3301"), ""},
++        {"empty", id(""), ""},
++        {"4096 characters", id(std::string(4096, 'A')), ""},
++        {"null", R"("group_id":null,)", std::nullopt},
++        {"a number", R"("group_id":7,)", std::nullopt},
++        {"absent", "", std::nullopt},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.what);
++        JsonDocument doc;
++        JsonObject root;
++        ASSERT_TRUE(parse(R"({"type":"group/update","payload":{)" + row.member +
++                              R"("playback_state":"playing","group_name":"Kitchen"}})",
++                          doc, root));
++        GroupUpdateMessage msg;
++        ASSERT_EQ(process_group_update_message(root, &msg), row.taken.has_value());
++        if (!row.taken.has_value()) {
++            continue;
++        }
++        ASSERT_TRUE(msg.group.group_id.has_value());
++        EXPECT_EQ(msg.group.group_id->view(), *row.taken);
++        EXPECT_EQ(msg.group.playback_state, SendspinPlaybackState::PLAYING);
++        ASSERT_TRUE(msg.group.group_name.has_value());
++        EXPECT_EQ(msg.group.group_name->view(), "Kitchen");
++    }
++}
++
++// Servers before aiosendspin 11.0.0 send names over the 64 bytes messaging.md allows: server/hello
++// and group/update cut them at a UTF-8 character boundary.
++TEST(Protocol, ServerAndGroupNamesAreCutToTheCap) {
++    const std::string cap(MAX_FRIENDLY_NAME_BYTES, 'n');
++    const std::string below(MAX_FRIENDLY_NAME_BYTES - 1, 'n');
++    struct Row {
++        const char* what;
++        std::string name;
++        std::string kept;
++    };
++    const Row rows[] = {
++        {"Control: empty", "", ""},
++        {"Control: at the cap", cap, cap},
++        {"one byte over", cap + "n", cap},
++        {"far over", std::string(4096, 'n'), cap},
++        {"a two-byte character across the cap", below + "\xc3\xa9", below},
++        {"a four-byte character across the cap", below + "\xf0\x9f\x94\x8a", below},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.what);
++        JsonDocument hello_doc;
++        JsonObject hello_root;
++        ASSERT_TRUE(parse(R"({"type":"server/hello","payload":{"name":")" + row.name + R"("}})",
++                          hello_doc, hello_root));
++        ServerHelloMessage hello;
++        ASSERT_EQ(process_server_hello_message(hello_root, &hello), ParseOutcome::PARSED);
++        EXPECT_EQ(hello.name.view(), row.kept);
++
++        JsonDocument group_doc;
++        JsonObject group_root;
++        ASSERT_TRUE(parse(R"({"type":"group/update","payload":{)"
++                          R"("group_id":"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0",)"
++                          R"("group_name":")" +
++                              row.name + R"("}})",
++                          group_doc, group_root));
++        GroupUpdateMessage group;
++        ASSERT_TRUE(process_group_update_message(group_root, &group));
++        ASSERT_TRUE(group.group.group_name.has_value());
++        EXPECT_EQ(group.group.group_name->view(), row.kept);
++    }
++}
++
+ // messaging.md "server/hello": name is required, so a message without it is rejected; server_id
+ // comes from the Noise handshake result.
+ TEST(Protocol, ServerHelloRequiresName) {
+@@ -1260,8 +1341,6 @@ TEST(Protocol, ValuesOutsideTheirLimitsAreRejected) {
+         {"track 0", metadata, state("metadata", R"({"timestamp":1,"track":0})"), R},
+         {"Control: a 64-byte server name, 8 languages, one of 35 bytes", hello,
+          server_hello(std::string(MAX_FRIENDLY_NAME_BYTES, 'n'), eight_tags), P},
+-        {"a 65-byte server name", hello,
+-         server_hello(std::string(MAX_FRIENDLY_NAME_BYTES + 1, 'n'), R"(["en"])"), R},
+         {"9 languages", hello, server_hello("srv", R"(["a","b","c","d","e","f","g","h","i"])"), R},
+         {"Control: one language", hello, server_hello("srv", R"(["en"])"), P},
+         {"no languages", hello, server_hello("srv", "[]"), R},
+@@ -1271,8 +1350,6 @@ TEST(Protocol, ValuesOutsideTheirLimitsAreRejected) {
+         {"an active_roles entry with a space", activate, active_role("player @v1"), R},
+         {"Control: a 64-byte group_name", group,
+          group_name(std::string(MAX_FRIENDLY_NAME_BYTES, 'g')), P},
+-        {"a 65-byte group_name", group, group_name(std::string(MAX_FRIENDLY_NAME_BYTES + 1, 'g')),
+-         R},
+     };
+     for (const Row& row : rows) {
+         SCOPED_TRACE(row.what);

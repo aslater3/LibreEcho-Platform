@@ -1,0 +1,427 @@
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index 2aeb00bb2f89d2420c902480adad3b3910f90d79..be224770aa5519c732f63348ee938e3f36274bd6 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -1566,7 +1566,8 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
+ | `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be closed at once); at most 7 on ESP, where a larger value is clamped |
+ | `httpd_ctrl_port` | `uint16_t` | `0` | ESP-IDF httpd control port; `0` uses `ESP_HTTPD_DEF_CTRL_PORT + 1` to avoid conflict with the web_server component |
+ | `time_burst_size` | `uint8_t` | `8` | Number of messages per time sync burst. Below `SendspinClientConfig::MIN_BURST_SIZE` (8) makes `start()` fail. |
+-| `time_burst_interval_ms` | `int64_t` | `9000` | Milliseconds from the start of one time sync burst to the start of the next. Each message waits for its reply at most `time_burst_interval_ms / (time_burst_size + 1)` (1000 by default), less once late ticks have eaten into the time left before the next burst, before the next is sent. A reply that does not arrive within its wait, or a message the connection does not send, ends the burst without a measurement (messaging.md "Clock Synchronization" feeds the filter only from a burst with every reply), and the next burst then starts after that wait rather than on its schedule, doubling with each such burst in a row until the schedule is sooner and back to one wait after a burst with every reply; a burst still running when the next starts ends there. At most `time_burst_size` or above `SendspinClientConfig::MAX_BURST_INTERVAL_MS` (9000) makes `start()` fail: a burst's first message waits for the main loop's high-performance grant, so a burst starts up to one `loop()` period late, and the cap leaves that a second under messaging.md "Clock Synchronization"'s 10-second spacing (`MAX_BURST_SPACING_MS`). |
++| `time_burst_interval_ms` | `int64_t` | `9000` | Milliseconds from the start of one time sync burst to the start of the next, at the longest when `time_burst_min_interval_ms` is set. Each message waits for its reply at most `time_burst_interval_ms / (time_burst_size + 1)` (1000 by default), less once late ticks have eaten into the time left before the next burst, before the next is sent. A reply that does not arrive within its wait, or a message the connection does not send, ends the burst without a measurement (messaging.md "Clock Synchronization" feeds the filter only from a burst with every reply), and the next burst then starts after that wait rather than on its schedule, doubling with each such burst in a row until the schedule is sooner and back to one wait after a burst with every reply; a burst still running when the next starts ends there. At most `time_burst_size` or above `SendspinClientConfig::MAX_BURST_INTERVAL_MS` (9000) makes `start()` fail: a burst's first message waits for the main loop's high-performance grant, so a burst starts up to one `loop()` period late, and the cap leaves that a second under messaging.md "Clock Synchronization"'s 10-second spacing (`MAX_BURST_SPACING_MS`). |
++| `time_burst_min_interval_ms` | `std::optional<int64_t>` | unset | Milliseconds from the start of one time sync burst to the start of the next at the shortest. Once a burst has every reply, the next starts twice as long after its start as the burst took, but no sooner than this and no later than `time_burst_interval_ms`: with `2000`, a server that answers within 125 ms is measured every 2 seconds, one that takes 300 ms every 4.8 seconds. The waits for the replies stay those of `time_burst_interval_ms`, so a slow server or a single late reply never costs the clock more than with this unset. The inbound ring is sized for bursts this close together, 84,864 bytes more with the default player at `2000`. Unset starts every burst `time_burst_interval_ms` after the last. At most `time_burst_size` or above `time_burst_interval_ms` makes `start()` fail. |
+ | `liveness_timeout_ms` | `std::optional<int64_t>` | unset (`30000`) | Milliseconds of inbound silence before the established connection is dropped as dead, with a `restart` goodbye so a server that was only slow reconnects. Unset is three times `MAX_BURST_SPACING_MS`, tolerating two consecutive time bursts with no reply at any interval `start()` accepts. An explicit value below `time_burst_interval_ms` drops healthy connections. Set or derived, it is capped at `SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS` (30 minutes). `0` disables the check. |
+ | `inbound_ring_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the shared inbound ring every admitted connection receives into (sized from the player's `audio_buffer_capacity`, the visualizer's `buffer_capacity`, one image per artwork channel in flight plus the artwork images that arrive behind a held audio chunk, and a baseline every configuration pays, which is also its floor, of two of the longest messages the enabled roles need in one piece: 131,152 bytes with the artwork role or a player whose advertised buffer reaches a Noise frame, 32,880 with neither and no larger visualizer message, two of the player's longest chunks in between; audio is decoded straight out of it) and each connection's fallback buffer, which holds a pre-admission message or a message longer than the ring takes. The sizing budgets the control messages and time replies that arrive while the oldest held audio chunk or visualizer frame, or an artwork part waiting for the decode thread to copy it, is out; an exhausted ring closes the connection ([The Inbound Ring](internals.md#the-inbound-ring)). `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. Use `PREFER_INTERNAL` on devices with slow PSRAM (e.g., plain ESP32) to avoid stuttering. ESP-IDF only; ignored on host. |
+ | `noise_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the Noise transport's fragment reassembly buffer and the outbound send buffer every JSON message is serialized into. The reassembly buffer grows with the largest fragmented message received (a player audio chunk) and retains its capacity for the life of the connection, so keeping it in SPIRAM protects internal RAM. Independent of `inbound_ring_location` (which covers the inbound ring). ESP-IDF only; ignored on host. |
+diff --git a/docs/internals.md b/docs/internals.md
+index 1d50884b302a65b3d21b385abe8e64f015e80865..de48e02679f288ff6c2cb44c9f7c7b2f59bf5d43 100644
+--- a/docs/internals.md
++++ b/docs/internals.md
+@@ -69,7 +69,7 @@ One `InboundRing` serves every admitted connection, created by `start()` whateve
+ 
+ Space is reclaimed in ring order, so everything received while the oldest held item is out stays allocated until it returns. Each holder's outstanding items, except a player chunk whose decoding has started, are charged to its own `InboundQuota` on the protocol task, all but the codec headers, artwork announces and stream markers the task writes itself: a role over its quota has the new item dropped and returned with a warning, and the other holders keep flowing. A `stream/clear` or `stream/end` releases the player's listed items from its quota at once, leaving them for the sync task to discard. A `stream/clear` with `from_timestamp` instead unlinks and returns the listed items from its cut on at once (`InboundItemList::discard_from()`), so only their charges go. `derive_inbound_ring_bytes()` (`src/inbound_ring.h`) sizes the ring from the quotas, the pass-through traffic that arrives during the longest hold (state JSON, time-burst replies, and visualizer frames behind held audio), the artwork images that window carries, and a baseline every configuration pays of two of the longest messages the enabled roles need in one item, which is also its floor: a JSON message (`INBOUND_JSON_MESSAGE_BYTES`), the longest chunk the player's and the visualizer's advertised buffers allow, or a maximal Noise frame with artwork. A message longer than the ring takes (`InboundRing::max_message_bytes()`) goes through the connection's fallback buffer, in order behind the ring items the connection wrote before it. The buffer each stream role advertises is capped at the ring's largest item (see `PlayerRole::Impl::advertised_buffer_capacity()`).
+ 
+-The same ordering bounds the control traffic. Everything an admitted connection receives goes through the ring, the control messages (`stream/end`, `server/activate`, the pairing messages) and the `server/time` replies included, and while the oldest audio chunk or visualizer frame a role holds, or an artwork part waiting for the decode thread to copy it, is out, they have only the pass-through allowance the derivation budgets for that hold: the state JSON at `INBOUND_STATE_BYTES_PER_SECOND` and the time bursts at the configured cadence. Once it is used up (a sync task stalled in `on_audio_output()`, a server far over the buffer it was advertised, a visualizer stream sparser than its `rate_max`, control traffic well above that rate, or time bursts brought forward after lost replies on a link that keeps losing one in every few bursts, up to about twice the configured cadence), a message finds no room within `INBOUND_ACQUIRE_TIMEOUT_MS` and the transport closes the connection at once, on host and ESP alike, with the warning `No inbound ring space for a <len>-byte message within <timeout> ms: ring pinned behind held items (<held> bytes held); closing the connection` (`SendspinConnection::route_inbound_message()`). A message routed to the fallback buffer closes it the same way when the previous one is still unconsumed after the same bound (`Fallback buffer still holds the previous message after <timeout> ms; closing the connection for a <len>-byte message`, `SendspinConnection::route_to_fallback()`). Neither message can be dropped and the connection kept: the Noise receive nonce counts every frame, so a frame never decrypted leaves the connection unable to authenticate the next one. The protocol task reports the loss once, as for any transport close.
++The same ordering bounds the control traffic. Everything an admitted connection receives goes through the ring, the control messages (`stream/end`, `server/activate`, the pairing messages) and the `server/time` replies included, and while the oldest audio chunk or visualizer frame a role holds, or an artwork part waiting for the decode thread to copy it, is out, they have only the pass-through allowance the derivation budgets for that hold: the state JSON at `INBOUND_STATE_BYTES_PER_SECOND` and the time bursts at the closest spacing configured (`time_burst_min_interval_ms`, or `time_burst_interval_ms` when that is unset). Once it is used up (a sync task stalled in `on_audio_output()`, a server far over the buffer it was advertised, a visualizer stream sparser than its `rate_max`, control traffic well above that rate, or time bursts brought forward after lost replies on a link that keeps losing one in every few bursts, up to about twice the configured cadence), a message finds no room within `INBOUND_ACQUIRE_TIMEOUT_MS` and the transport closes the connection at once, on host and ESP alike, with the warning `No inbound ring space for a <len>-byte message within <timeout> ms: ring pinned behind held items (<held> bytes held); closing the connection` (`SendspinConnection::route_inbound_message()`). A message routed to the fallback buffer closes it the same way when the previous one is still unconsumed after the same bound (`Fallback buffer still holds the previous message after <timeout> ms; closing the connection for a <len>-byte message`, `SendspinConnection::route_to_fallback()`). Neither message can be dropped and the connection kept: the Noise receive nonce counts every frame, so a frame never decrypted leaves the connection unable to authenticate the next one. The protocol task reports the loss once, as for any transport close.
+ 
+ ### Inbox
+ 
+@@ -149,7 +149,7 @@ Every role state slot is a `GenerationSlot<T>`, except the metadata and color ro
+     the YieldPacer called for, before the tick returns
+ ```
+ 
+-The tick returns the milliseconds until the earliest of its timers: a nursery entry's establish deadline, an admitted connection's liveness, re-prove or pairing-attempt deadline, the pairing window, a released outbound connection's reaping deadline, a pending upgrade on the ESP server, the WebSocket server retry, and each time burst's next send, the end of its message's wait, or its next burst's start. With none pending it returns `ProtocolTask::NO_DEADLINE` and the task waits for a wake alone; a receive pass stopped by its item bound or its YieldPacer, or one that freed a held-back fallback message, returns 0 and runs again at once, after the pacer's sleep (at most `YIELD_WINDOW_LENGTH_US + YIELD_MAX_UNIT_US`, plus up to a tick of rounding) when it called for one. No timer is periodic, the network included: the main loop polls the provider and wakes the task when it comes up. So an idle admitted connection wakes the task for its time bursts (one deadline per `time_burst_interval_ms`, then one wake per reply) and its inbound traffic. Every handler a message reaches runs inside step 5, so an activation is applied, and a nursery connection that it makes operational admitted, before the connection's next message is parsed.
++The tick returns the milliseconds until the earliest of its timers: a nursery entry's establish deadline, an admitted connection's liveness, re-prove or pairing-attempt deadline, the pairing window, a released outbound connection's reaping deadline, a pending upgrade on the ESP server, the WebSocket server retry, and each time burst's next send, the end of its message's wait, or its next burst's start. With none pending it returns `ProtocolTask::NO_DEADLINE` and the task waits for a wake alone; a receive pass stopped by its item bound or its YieldPacer, or one that freed a held-back fallback message, returns 0 and runs again at once, after the pacer's sleep (at most `YIELD_WINDOW_LENGTH_US + YIELD_MAX_UNIT_US`, plus up to a tick of rounding) when it called for one. No timer is periodic, the network included: the main loop polls the provider and wakes the task when it comes up. So an idle admitted connection wakes the task for its time bursts (one deadline per burst, then one wake per reply) and its inbound traffic. Every handler a message reaches runs inside step 5, so an activation is applied, and a nursery connection that it makes operational admitted, before the connection's next message is parsed.
+ 
+ ## One Main Loop Drain
+ 
+diff --git a/docs/playback-sync.md b/docs/playback-sync.md
+index f3753e34f6b745414b7b7a037c63281ab6f5311c..62a87e860210bc89fcbdef0f2710c6b1ed80df46 100644
+--- a/docs/playback-sync.md
++++ b/docs/playback-sync.md
+@@ -6,7 +6,7 @@ This document explains how the library keeps audio in time with the server: esti
+ 
+ Each connection owns one `SendspinTimeFilter` (`src/time_filter.h`), created once when the connection is set up and never replaced, and one `SendspinTimeBurst`. Only that connection's own measurements feed its filter: the protocol task hands a `server/time` reply to the burst of the connection it arrived on, and only when it answers that connection's `client/time` in flight. The role threads convert through a copy of the primary admitted connection's filter transform (`docs/internals.md`, "Time Filter Slot").
+ 
+-`SendspinTimeBurst` (`src/time_burst.h`) collects measurements in NTP-style bursts: `time_burst_size` `client/time` exchanges whose lowest-round-trip measurement goes to the filter, at a normal cadence of one burst every `time_burst_interval_ms` (both in `SendspinClientConfig`; messaging.md "Clock Synchronization" bounds the size and the spacing). Each message waits for its reply at most a share of the time left before the next burst, then the next is sent. Only a valid burst feeds the filter: a reply that does not arrive within its wait, or a message the connection does not send, ends the burst with no measurement, and the next burst then starts early, after `SendspinTimeBurst`'s retry delay, so a lost reply delays the first clock sync, which the first `client/state` waits for, by far less than an interval. The protocol task runs each admitted connection's burst while that connection is operational, and high-performance networking is held for its duration so the round trips are not inflated by power saving: the burst sends its first `client/time` only once the main loop has delivered the request to the listener (`docs/internals.md`, "One Main Loop Drain").
++`SendspinTimeBurst` (`src/time_burst.h`) collects measurements in NTP-style bursts: `time_burst_size` `client/time` exchanges whose lowest-round-trip measurement goes to the filter, at a normal cadence of one burst every `time_burst_interval_ms` (both in `SendspinClientConfig`; messaging.md "Clock Synchronization" bounds the size and the spacing). With `time_burst_min_interval_ms` set, a valid burst brings the next one forward to twice as long after its own start as it took, between that minimum and `time_burst_interval_ms`, so a server that answers fast is measured often, while a slow one keeps the longer waits it needs to complete a burst. Each message waits for its reply at most a share of the time left before the next burst, then the next is sent. Only a valid burst feeds the filter: a reply that does not arrive within its wait, or a message the connection does not send, ends the burst with no measurement, and the next burst then starts early, after `SendspinTimeBurst`'s retry delay, so a lost reply delays the first clock sync, which the first `client/state` waits for, by far less than an interval. The protocol task runs each admitted connection's burst while that connection is operational, and high-performance networking is held for its duration so the round trips are not inflated by power saving: the burst sends its first `client/time` only once the main loop has delivered the request to the listener (`docs/internals.md`, "One Main Loop Drain").
+ 
+ Each `client/time` round trip is timed from the socket write, not from the time the message carries: `SendspinConnection::send_time_message()` hands `NoiseTransport::send_staged_json()` a hook that the transport runs immediately before writing the message's frame, and the echoed `client_transmitted` only identifies the frame a `server/time` answers (`SendspinConnection::claim_time_frame()`). Recording the write time before the write, never after it, keeps every scheduling delay on the side that lengthens the measured round trip, which `max_error` reports and the burst's lowest-round-trip selection discards.
+ 
+diff --git a/include/sendspin/config.h b/include/sendspin/config.h
+index f95b30789db74a3c77920d704cc1e08089ff840d..3289bc8586a8d5d41624e8707b6753bf207aa7f5 100644
+--- a/include/sendspin/config.h
++++ b/include/sendspin/config.h
+@@ -342,6 +342,12 @@ struct SendspinClientConfig {
+     /// waits for its reply (at most time_burst_interval_ms / (time_burst_size + 1)) and how soon a
+     /// burst follows one that lost a reply
+     int64_t time_burst_interval_ms{DEFAULT_BURST_INTERVAL_MS};
++    /// Milliseconds from one burst's start to the next's at the shortest, to measure a server that
++    /// answers fast more often without cutting the waits a slow one needs: after a burst that got
++    /// every reply, the next starts twice as long after its start as it took, but no sooner than
++    /// this and no later than time_burst_interval_ms. Unset leaves the spacing at
++    /// time_burst_interval_ms
++    std::optional<int64_t> time_burst_min_interval_ms{};
+ 
+     static constexpr int64_t MAX_LIVENESS_TIMEOUT_MS = 30LL * 60 * 1000;  ///< Liveness timeout cap
+ 
+diff --git a/src/client.cpp b/src/client.cpp
+index 54e46ce5d775009d6e1b642dbaed5649083eb65d..87051a45268f01eb3f392b4aa7e29861912f19ee 100644
+--- a/src/client.cpp
++++ b/src/client.cpp
+@@ -486,6 +486,16 @@ bool SendspinClient::start() {
+                 SendspinClientConfig::MAX_BURST_INTERVAL_MS);
+         return false;
+     }
++    if (const std::optional<int64_t>& min_interval_ms = this->config_.time_burst_min_interval_ms;
++        min_interval_ms.has_value() &&
++        (*min_interval_ms <= burst_size || *min_interval_ms > burst_interval_ms)) {
++        SS_LOGE(TAG,
++                "A minimum of %" PRId64
++                " ms between time bursts is out of range (more ms than the %u messages, at most "
++                "the interval of %" PRId64 " ms); cannot start",
++                *min_interval_ms, burst_size, burst_interval_ms);
++        return false;
++    }
+     for (size_t i = 0; i < this->config_.application_roles.size(); ++i) {
+         SendspinApplicationRole& app_role = this->config_.application_roles[i];
+         if (!is_valid_application_role_name(app_role.role)) {
+@@ -779,7 +789,10 @@ bool SendspinClient::create_inbound_ring() {
+     // its size, down to two JSON messages without the player, the visualizer or artwork.
+     InboundRingBudget budget;
+     budget.time_burst_size = this->config_.time_burst_size;
+-    budget.time_burst_interval_ms = this->config_.time_burst_interval_ms;
++    // The shortest spacing: a server that answers fast is measured that often for as long as the
++    // connection lasts, so its replies arrive at that rate through the whole hold window.
++    budget.time_burst_interval_ms =
++        this->config_.time_burst_min_interval_ms.value_or(this->config_.time_burst_interval_ms);
+     size_t player_message_bytes = 0;
+     size_t visualizer_message_bytes = 0;
+     bool artwork = false;
+diff --git a/src/connection_manager.cpp b/src/connection_manager.cpp
+index 88741353be40fc09023d6790a83edea7a7dc1895..96449edc66cb6e0b4cf4e16e9150ac8bb799f3b7 100644
+--- a/src/connection_manager.cpp
++++ b/src/connection_manager.cpp
+@@ -334,7 +334,8 @@ bool ConnectionManager::on_new_connection(const std::shared_ptr<SendspinServerCo
+     // On the transport's delivery thread, ahead of the connection's first frame and before the
+     // protocol task can reach the connection: the push below publishes these writes to the task.
+     conn->time_burst().configure(this->client_->config_.time_burst_size,
+-                                 this->client_->config_.time_burst_interval_ms);
++                                 this->client_->config_.time_burst_interval_ms,
++                                 this->client_->config_.time_burst_min_interval_ms);
+     conn->set_inbound_buffer_location(this->client_->config_.inbound_ring_location);
+     conn->set_noise_buffer_location(this->client_->config_.noise_buffer_location);
+     conn->set_json_arena(this->json_arena());
+@@ -433,7 +434,8 @@ void ConnectionManager::connect_to(std::string url) {
+                                 this->client_->protocol_task_.get());
+ 
+     client_conn->time_burst().configure(this->client_->config_.time_burst_size,
+-                                        this->client_->config_.time_burst_interval_ms);
++                                        this->client_->config_.time_burst_interval_ms,
++                                        this->client_->config_.time_burst_min_interval_ms);
+ 
+     // Start the nursery clock: the nursery scan reaps the connection if it has not completed the
+     // hello handshake within NURSERY_ESTABLISH_TIMEOUT_US. The stamp predates DNS/TCP resolve,
+diff --git a/src/inbound_ring.h b/src/inbound_ring.h
+index 1533ea63af7415d21c36a5ac5b7c906e0976aced..e8c890428349f14030f1a6805edc66f69f15d5a2 100644
+--- a/src/inbound_ring.h
++++ b/src/inbound_ring.h
+@@ -1302,7 +1302,8 @@ struct InboundRingBudget {
+     size_t artwork_hold_bytes{0};
+     /// SendspinClientConfig::time_burst_size: server/time replies per burst.
+     size_t time_burst_size{SendspinClientConfig::DEFAULT_BURST_SIZE};
+-    /// SendspinClientConfig::time_burst_interval_ms: milliseconds between burst starts.
++    /// Milliseconds between burst starts at the shortest:
++    /// SendspinClientConfig::time_burst_min_interval_ms or, unset, time_burst_interval_ms.
+     int64_t time_burst_interval_ms{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
+     /// The longest message the enabled roles need in one ring item
+     /// (inbound_largest_message_bytes()), which sets the ring's floor and its pass-through
+diff --git a/src/time_burst.cpp b/src/time_burst.cpp
+index 3733fb4af945da496338971f71dfc8ec6aecc7c3..2f2167ed82b91462329b02b981221b6af003b624 100644
+--- a/src/time_burst.cpp
++++ b/src/time_burst.cpp
+@@ -118,6 +118,12 @@ bool SendspinTimeBurst::on_time_response(SendspinConnection* conn, const TimeRes
+     if (this->burst_running()) {
+         return false;
+     }
++    // By the reply's arrival, not the tick that reads it, so a slow tick lengthens nothing.
++    const int64_t opened_ms = this->next_burst_due_time_ - this->burst_interval_ms_;
++    const int64_t duration_ms = response.timestamp / US_PER_MS - opened_ms;
++    this->next_burst_due_time_ =
++        opened_ms +
++        std::clamp(2 * duration_ms, this->min_burst_interval_ms_, this->burst_interval_ms_);
+     this->complete_burst(conn);
+     this->pending_burst_completed_ = true;
+     return true;
+@@ -140,9 +146,11 @@ uint32_t SendspinTimeBurst::ms_until_due(int64_t now_ms) const {
+     return ms_until(due_ms * US_PER_MS, now_ms * US_PER_MS);
+ }
+ 
+-void SendspinTimeBurst::configure(uint8_t burst_size, int64_t burst_interval_ms) {
++void SendspinTimeBurst::configure(uint8_t burst_size, int64_t burst_interval_ms,
++                                  std::optional<int64_t> min_burst_interval_ms) {
+     this->burst_size_ = burst_size;
+     this->burst_interval_ms_ = burst_interval_ms;
++    this->min_burst_interval_ms_ = min_burst_interval_ms.value_or(burst_interval_ms);
+     this->reset();
+ }
+ 
+diff --git a/src/time_burst.h b/src/time_burst.h
+index f6e4e482183d62837b87aa5199514938dc01d58c..3fd4ca9a035b4c0ff44b018ef7b56e09eb126af1 100644
+--- a/src/time_burst.h
++++ b/src/time_burst.h
+@@ -22,6 +22,7 @@
+ 
+ #include <cstdint>
+ #include <limits>
++#include <optional>
+ 
+ namespace sendspin {
+ 
+@@ -54,16 +55,20 @@ struct TimeBurstResult {
+  *
+  * messaging.md "Clock Synchronization" bounds the burst size and the spacing, and defines a valid
+  * burst: every message answered, with none timing out. A burst opens one interval after the last
+- * one opened. Each message waits for its reply at most interval / (burst size + 1); once late
+- * ticks have eaten into the time left before the next burst, at most an equal share of that among
+- * it and the messages after it, so the waits shorten rather than the burst. A message that gets no
+- * reply in time, or that the connection does not send, ends the burst there, and so does the next
+- * burst falling due; such a burst feeds the filter nothing. The next burst then opens after the
+- * retry delay, if that is sooner than its schedule: the per-message wait after the first such
+- * burst, doubled after each further one in a row up to the interval, and the per-message wait
+- * again once a burst is valid. A lost reply so delays the next measurement by its own wait plus
+- * one retry delay, not an interval, while a server that never answers is retried sooner at first
+- * and then settles at the schedule's pace.
++ * one opened, or sooner after a valid burst when a minimum interval is configured: then twice as
++ * long after that burst's start as it took, but no sooner than the minimum. Each burst sets only
++ * the spacing to the next one, and the waits stay the interval's: a server too slow for the minimum
++ * still completes its bursts, and a disturbance costs no more than the burst it hits. Each message
++ * waits for its reply at most interval / (burst size + 1); once late ticks have eaten into the time
++ * left before the next burst, at most an equal share of that among it and the messages after it, so
++ * the waits shorten rather than the burst. A message that gets no reply in time, or that the
++ * connection does not send, ends the burst there, and so does the next burst falling due; such a
++ * burst feeds the filter nothing. The next burst then opens after the retry delay, if that is
++ * sooner than its schedule: the per-message wait after the first such burst, doubled after each
++ * further one in a row up to the interval, and the per-message wait again once a burst is valid. A
++ * lost reply so delays the next measurement by its own wait plus one retry delay, not an interval,
++ * while a server that never answers is retried sooner at first and then settles at the schedule's
++ * pace.
+  *
+  * Each SendspinConnection owns one, beside its time filter, and drives it on the protocol task:
+  * 1. Call loop() on each tick while the connection is admitted and operational, and wake again
+@@ -118,8 +123,8 @@ public:
+     bool on_time_response(SendspinConnection* conn, const TimeResponse& response);
+ 
+     /// @brief Whether the next loop() opens a new burst, which sends its first time frame: none is
+-    /// running, or the one running is due to end, and the interval since the last opened, or the
+-    /// retry delay after a burst that was not valid, has elapsed
++    /// running, or the one running is due to end, and the time from the last one opened to the
++    /// next, or the retry delay after a burst that was not valid, has elapsed
+     /// @param now_ms platform_time_us() / US_PER_MS, the value the caller passes loop().
+     [[nodiscard]] bool starts_burst(int64_t now_ms) const {
+         return now_ms >= this->next_burst_due_time_;
+@@ -144,9 +149,13 @@ public:
+     /// @brief Configures burst parameters and resets the burst. Call before the first loop()
+     /// invocation. Defaults match the library's built-in values if configure() is never called.
+     /// @param burst_size Number of time messages per burst.
+-    /// @param burst_interval_ms Milliseconds from one burst's start to the next's; at least
++    /// @param burst_interval_ms Milliseconds from one burst's start to the next's at most; at least
+     ///        burst_size + 1, so a message of a burst on time waits at least 1 ms.
+-    void configure(uint8_t burst_size, int64_t burst_interval_ms);
++    /// @param min_burst_interval_ms The shortest spacing a valid burst brings the next forward to
++    ///        (see the class comment), positive and at most burst_interval_ms; unset brings none
++    ///        forward.
++    void configure(uint8_t burst_size, int64_t burst_interval_ms,
++                   std::optional<int64_t> min_burst_interval_ms = std::nullopt);
+ 
+     /// @brief Reset state (call on connection loss/change); the next burst is due at once
+     void reset();
+@@ -178,10 +187,13 @@ protected:
+     int64_t best_timestamp_{0};
+     // When loop() gives up on the message awaiting a reply (see the class comment)
+     int64_t current_message_deadline_{0};
+-    // When the next burst opens: one interval after the last opened or, if sooner, the retry delay
+-    // after a burst that was not valid; 0 (due at once on any clock reading) after reset()
++    // When the next burst opens: one interval after the last opened, brought forward by a valid
++    // burst (see the class comment) or, if sooner, to the retry delay after one that was not; 0
++    // (due at once on any clock reading) after reset()
+     int64_t next_burst_due_time_{0};
+     int64_t burst_interval_ms_{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
++    // burst_interval_ms_ when configure() got none
++    int64_t min_burst_interval_ms_{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
+     // How soon the next burst opens after one that is not valid (see the class comment)
+     int64_t retry_delay_ms_{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS /
+                             (SendspinClientConfig::DEFAULT_BURST_SIZE + 1)};
+diff --git a/tests/test_client_lifecycle.cpp b/tests/test_client_lifecycle.cpp
+index 4b5fac7e7c00a1d67e0b257b5ab790a361278a62..e3a841ddcbfb5e51a13ee2fa7fa2a29ae788ff93 100644
+--- a/tests/test_client_lifecycle.cpp
++++ b/tests/test_client_lifecycle.cpp
+@@ -4319,6 +4319,7 @@ TEST(SendspinClientStart, RejectsTimeBurstSettingsOutOfRange) {
+         uint8_t size;
+         int64_t interval_ms;
+         bool expect_started;
++        std::optional<int64_t> min_interval_ms{};
+     };
+     constexpr uint8_t SIZE = SendspinClientConfig::MIN_BURST_SIZE;
+     constexpr int64_t MAX_INTERVAL_MS = SendspinClientConfig::MAX_BURST_INTERVAL_MS;
+@@ -4330,6 +4331,10 @@ TEST(SendspinClientStart, RejectsTimeBurstSettingsOutOfRange) {
+         {"an interval leaving a message no wait", SIZE, SIZE, false},
+         {"Control: the longest interval", SIZE, MAX_INTERVAL_MS, true},
+         {"an interval past the longest", SIZE, MAX_INTERVAL_MS + 1, false},
++        {"Control: the shortest minimum interval", SIZE, MAX_INTERVAL_MS, true, SIZE + 1},
++        {"a minimum interval of no more ms than messages", SIZE, MAX_INTERVAL_MS, false, SIZE},
++        {"Control: a minimum interval equal to the interval", SIZE, 5000, true, 5000},
++        {"a minimum interval past the interval", SIZE, 5000, false, 5001},
+     };
+     for (const Row& row : rows) {
+         SCOPED_TRACE(row.name);
+@@ -4337,6 +4342,7 @@ TEST(SendspinClientStart, RejectsTimeBurstSettingsOutOfRange) {
+         SendspinClientConfig config = make_config(0);
+         config.time_burst_size = row.size;
+         config.time_burst_interval_ms = row.interval_ms;
++        config.time_burst_min_interval_ms = row.min_interval_ms;
+         SendspinClient client(config);
+         client.set_network_provider(&network);
+         EXPECT_EQ(client.start(), row.expect_started);
+@@ -5277,6 +5283,7 @@ TEST(ClientLifecycle, TheInboundRingFollowsTheEnabledRoles) {
+         size_t expected_player_advertised;
+         size_t expected_visualizer_advertised;
+         int64_t burst_interval_ms{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
++        std::optional<int64_t> min_burst_interval_ms{};
+     };
+     const Row rows[] = {
+         {"no roles: two JSON messages", 0, 32880, 16400, 0, 0},
+@@ -5295,6 +5302,9 @@ TEST(ClientLifecycle, TheInboundRingFollowsTheEnabledRoles) {
+          PLAYER, 1247696, INBOUND_MAX_MESSAGE_BYTES, 623808, 0},
+         {"the default player, a time burst every second: its share fits the larger ring", PLAYER,
+          1442384, INBOUND_MAX_MESSAGE_BYTES, 666666, 0, 1000},
++        {"the default player, time bursts brought forward to one every second: the same ring",
++         PLAYER, 1442384, INBOUND_MAX_MESSAGE_BYTES, 666666, 0,
++         SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS, 1000},
+         {"every role", PLAYER | VISUALIZER | ARTWORK | CONTROLLER_METADATA, 1828344,
+          INBOUND_MAX_MESSAGE_BYTES, 666666, 585},
+     };
+@@ -5303,6 +5313,7 @@ TEST(ClientLifecycle, TheInboundRingFollowsTheEnabledRoles) {
+         TestNetworkProvider network;
+         SendspinClientConfig config = make_config(0);
+         config.time_burst_interval_ms = row.burst_interval_ms;
++        config.time_burst_min_interval_ms = row.min_burst_interval_ms;
+         SendspinClient client(config);
+         client.set_network_provider(&network);
+         if ((row.roles & (PLAYER | SMALL_PLAYER)) != 0) {
+diff --git a/tests/test_noise_transport.cpp b/tests/test_noise_transport.cpp
+index 03f9bb61ab65d55dc8f5b94cc7374402d533127a..718c498814cff5bdc237a8bae82eb108b87dad53 100644
+--- a/tests/test_noise_transport.cpp
++++ b/tests/test_noise_transport.cpp
+@@ -70,6 +70,7 @@ extern "C" {
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -1959,6 +1960,104 @@ TEST(TimeBurst, ABurstThatIsNotValidBringsTheNextForward) {
+     }
+ }
+ 
++// With a minimum interval, a valid burst brings the next one forward to twice as long after its
++// own start as it took, held between the minimum and the interval. Every message keeps the
++// interval's wait (1000 ms here), so a server too slow for the minimum still sets the clock, and
++// a disturbance costs its own burst only: no spacing outlives the burst it follows. The server
++// answers each message after the row's delay, or that long after its stall when the message
++// arrives inside one; the stall runs from stall_from_ms to stall_until_ms after the first burst's
++// start. The burst is driven at each time ms_until_due() names and at each reply, a reply that
++// arrives after its message was given up on included.
++TEST(TimeBurst, AValidBurstBringsTheNextForwardToTwiceItsDuration) {
++    constexpr int64_t START_MS = 1'000'000;
++    constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
++    constexpr uint8_t SIZE = SendspinClientConfig::DEFAULT_BURST_SIZE;
++    static_assert(INTERVAL_MS / (SIZE + 1) == 1000, "the expected times below assume a 1 s wait");
++    constexpr int64_t MIN_INTERVAL_MS = 2000;
++    constexpr int64_t NEVER_MS = 1'000'000;
++    struct Row {
++        const char* name;
++        std::optional<int64_t> min_interval_ms;
++        int64_t delay_ms;
++        /// The one message answered after slow_delay_ms, counted from 0 over all bursts; -1: none.
++        int slow_message;
++        int64_t slow_delay_ms;
++        int64_t stall_from_ms;
++        int64_t stall_until_ms;
++        std::vector<int64_t> expected_opens_ms;
++        int64_t expected_synced_ms;  ///< The first burst's end; NEVER_MS when none completes.
++    };
++    const Row rows[] = {
++        {"a LAN server", MIN_INTERVAL_MS, 5, -1, 0, 0, 0, {0, 2000, 4000, 6000}, 40},
++        {"50 ms replies", MIN_INTERVAL_MS, 50, -1, 0, 0, 0, {0, 2000, 4000, 6000}, 400},
++        {"300 ms replies", MIN_INTERVAL_MS, 300, -1, 0, 0, 0, {0, 4800, 9600}, 2400},
++        {"800 ms replies: twice the duration is past the interval", MIN_INTERVAL_MS, 800, -1, 0,
++         0, 0, {0, 9000, 18000}, 6400},
++        {"one 300 ms reply in the first burst", MIN_INTERVAL_MS, 5, 3, 300, 0, 0,
++         {0, 2000, 4000, 6000}, 335},
++        {"one 1900 ms reply in the second burst: given up on, then as before", MIN_INTERVAL_MS, 5,
++         8, 1900, 0, 0, {0, 2000, 4000, 6000, 8000}, 40},
++        {"the server stalls for 1 s inside the second burst", MIN_INTERVAL_MS, 5, -1, 0, 2015,
++         3015, {0, 2000, 4015, 6015, 8015}, 40},
++        {"the server stalls for 1 s inside the first burst", MIN_INTERVAL_MS, 5, -1, 0, 20, 1020,
++         {0, 2020, 4020, 6020}, 2060},
++        {"a stall inside the first burst that its message outwaits", MIN_INTERVAL_MS, 5, -1, 0, 20,
++         1000, {0, 2040, 4040, 6040}, 1020},
++        {"no reply at all", MIN_INTERVAL_MS, NEVER_MS, -1, 0, 0, 0,
++         {0, 2000, 5000, 10000, 19000, 28000}, NEVER_MS},
++        {"Control: no minimum, a LAN server", std::nullopt, 5, -1, 0, 0, 0, {0, 9000, 18000}, 40},
++        {"Control: no minimum, 300 ms replies", std::nullopt, 300, -1, 0, 0, 0, {0, 9000, 18000},
++         2400},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
++        ASSERT_TRUE(r.has_value());
++        DeferredWriteConnection conn;
++        conn.set_noise_session(std::move(r->responder_session));
++        conn.set_client_hello_sent(true);
++        conn.set_server_hello_received(true);
++        SendspinTimeBurst burst;
++        burst.configure(SIZE, INTERVAL_MS, row.min_interval_ms);
++
++        std::vector<int64_t> opens_ms;
++        std::multimap<int64_t, int64_t> replies;  // The echo by its arrival.
++        int64_t synced_ms = NEVER_MS;
++        int64_t now_ms = START_MS;
++        int messages = 0;
++        // Bounded, so a burst that re-ticks at once fails rather than hangs.
++        for (int tick = 0; tick < 1000 && opens_ms.size() < row.expected_opens_ms.size(); ++tick) {
++            if (!burst.burst_running() && burst.starts_burst(now_ms)) {
++                opens_ms.push_back(now_ms - START_MS);
++            }
++            if (burst.loop(&conn, now_ms, true, false).sent) {
++                const int64_t delay_ms =
++                    messages == row.slow_message ? row.slow_delay_ms : row.delay_ms;
++                const int64_t sent_ms = now_ms - START_MS;
++                const bool stalled = sent_ms >= row.stall_from_ms && sent_ms < row.stall_until_ms;
++                replies.emplace(START_MS + (stalled ? row.stall_until_ms : sent_ms) + delay_ms,
++                                sent_client_transmitted(r->initiator.recv_cs,
++                                                        conn.sent_binary_.back()));
++                ++messages;
++            }
++            now_ms += burst.ms_until_due(now_ms);
++            if (!replies.empty() && replies.begin()->first <= now_ms) {
++                now_ms = replies.begin()->first;
++                TimeResponse reply;
++                reply.max_error = 50;
++                reply.timestamp = now_ms * 1000;
++                reply.client_transmitted = replies.begin()->second;
++                replies.erase(replies.begin());
++                if (burst.on_time_response(&conn, reply) && synced_ms == NEVER_MS) {
++                    synced_ms = now_ms - START_MS;
++                }
++            }
++        }
++        EXPECT_EQ(opens_ms, row.expected_opens_ms);
++        EXPECT_EQ(synced_ms, row.expected_synced_ms);
++    }
++}
++
+ // messaging.md "Clock Synchronization" bounds how far apart consecutive bursts start, so a burst
+ // opens one interval after the last opened. Each message waits at most a share of the time left,
+ // so a burst whose replies each arrive at the end of their waits, with each tick LATE_MS behind

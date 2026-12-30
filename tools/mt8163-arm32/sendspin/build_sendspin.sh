@@ -2,7 +2,7 @@
 #
 # LibreEcho Sendspin — Task 2 SDK/ARM32 feasibility build.
 #
-# Builds the *real* pinned sendspin-cpp RC1 SDK and the LibreEcho adapter fixture
+# Builds the *real* pinned sendspin-cpp SDK and the LibreEcho adapter fixture
 # (UI src/adapter/sendspin/CMakeLists.txt, UI tests/test_sendspin_sdk.cpp) on the
 # host, cross-builds the same fixture for armhf against a *compile sysroot* that
 # supplies the armhf glibc-2.39 development headers/objects, stages the project's

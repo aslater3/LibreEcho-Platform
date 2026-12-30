@@ -1,0 +1,1630 @@
+diff --git a/docs/playback-sync.md b/docs/playback-sync.md
+index 54afb263bcf643895d88e9c57905555923337e15..f5e9bea0dc1b1f7b77a5d8adfc660e48353e3e70 100644
+--- a/docs/playback-sync.md
++++ b/docs/playback-sync.md
+@@ -90,22 +90,26 @@ LOAD_CHUNK ──→ TRANSFER_AUDIO for the later pieces of a chunk already sync
+ 
+ - **INITIAL_SYNC** primes the audio pipeline with `INITIAL_SYNC_PRIMING_MS` of silence, then adds `extra_startup_silence_ms` (`PlayerRoleConfig`) of lead once the sink confirms it is consuming, so the decoder starts with slack ahead of the sink.
+ - **LOAD_CHUNK** decodes the next piece of a chunk partly decoded. With none, it takes the next encoded chunk once the clock is synced and decodes its first piece; a chunk later than its own length behind the playtime estimate, and than `HARD_SYNC_STEADY_THRESHOLD_US`, is discarded undecoded, since SYNCHRONIZE_AUDIO would drop every frame it decoded to. That length is predicted from the previous chunk of the stream, or `MAX_AUDIO_CHUNK_MS` until one has decoded; chunks within a stream are nearly the same length, and a wrong prediction costs at most the one decode it was spent on. A chunk less late than its own length keeps a playable remainder and is decoded, so that at most its late prefix is dropped. A chunk shorter than `HARD_SYNC_STEADY_THRESHOLD_US` can be later than its own length and still be decoded: in steady state soft sync keeps it whole, and otherwise all of it is dropped. A chunk that fails to decode is dropped from the failing piece on; the pieces before it were already written. While aligning (at stream start or after a seek) it feeds silence on an empty item list (`UNDERFLOW_SILENCE_KEEPALIVE_MS` at a time, in `src/sync_task.cpp`) to keep the sink fed, and what is left of that when a chunk arrives is dropped; outside alignment an empty list is left empty, so a stream winding down does not pile silence into the sink.
+-- **SYNCHRONIZE_AUDIO** compares the chunk's playback time, converted to the client clock and adjusted for the output delay and `fixed_delay_us`, with the time the next written audio will actually play. An error beyond `HARD_SYNC_THRESHOLD_US`, or `HARD_SYNC_STEADY_THRESHOLD_US` in steady state, is corrected at once (a hard sync): silence is inserted when the audio is early, at most `UNDERFLOW_SILENCE_KEEPALIVE_MS` of it before the error is measured again, and late audio is dropped. An output opened anew for a seek plays later than the estimate from before it has it, and its reports show that only while the silence is being written: written all at once, that silence would end too late, and the audio after it would lose its beginning. Playback is in steady state once `STEADY_STATE_AFTER_US` of audio has been written since a stream start, a seek, an underrun, a chunk skipped or failing to decode, a hard sync, or a change of the output delay or of the sink's latency: a jump is then heard, while before it the error is better closed at once. A time filter update that moves the error is not counted, though roles/player/v1.md "Correction quality" would allow it: soft sync takes that error too. A smaller error is corrected gradually (a soft sync, see [Soft Sync](#soft-sync)). The error is judged once per chunk: once any of its audio is released to the sink, its later pieces follow, still soft-synced, unless the sink has run dry since, and until then each piece is judged at its own time within the chunk, so a late chunk loses whole pieces up to the first it can still play. From stream start or a seek, after any hard sync, and when the sink's reports started its estimate over, the tighter `HARD_SYNC_SETTLE_THRESHOLD_US` applies until the error settles: silence and dropped audio are whole frames, rounded to leave half a one at most, and a hard sync outside alignment past `HARD_SYNC_THRESHOLD_US` is logged as a loss of sync. The hard sync thresholds are in `src/sync_task.cpp`.
++- **SYNCHRONIZE_AUDIO** compares the chunk's playback time, converted to the client clock and adjusted for the output delay and `fixed_delay_us`, with the time the next written audio will actually play. An error beyond `HARD_SYNC_THRESHOLD_US`, or `HARD_SYNC_STEADY_THRESHOLD_US` in steady state, is corrected at once (a hard sync): silence is inserted when the audio is early, at most `UNDERFLOW_SILENCE_KEEPALIVE_MS` of it before the error is measured again, and late audio is dropped. An output opened anew for a seek plays later than the estimate from before it has it, and its reports show that only while the silence is being written: written all at once, that silence would end too late, and the audio after it would lose its beginning. Playback is in steady state once `STEADY_STATE_AFTER_US` of audio has been written since a stream start, a seek, an underrun, a chunk skipped or failing to decode, a hard sync, or a change of the output delay or, beyond `MAX_REPORT_ERROR_US`, of the sink's latency: a jump is then heard, while before it the error is better closed at once. A time filter update that moves the error is not counted, though roles/player/v1.md "Correction quality" would allow it: soft sync takes that error too. A smaller error is corrected gradually (a soft sync, see [Soft Sync](#soft-sync)). The error is judged once per chunk: once any of its audio is released to the sink, its later pieces follow, still soft-synced, unless the sink has run dry since, and until then each piece is judged at its own time within the chunk, so a late chunk loses whole pieces up to the first it can still play. From stream start or a seek, after any hard sync, and when the sink's reports started its estimate over, the tighter `HARD_SYNC_SETTLE_THRESHOLD_US` applies until the error settles: silence and dropped audio are whole frames, rounded to leave half a one at most, and a hard sync outside alignment past `HARD_SYNC_THRESHOLD_US` is logged as a loss of sync. The hard sync thresholds are in `src/sync_task.cpp`.
+ 
+   After the sink ran dry the chunk is not judged yet. Audio written then plays later than at once, by the latency the sink starts with, and only a report of such audio shows by how much. So `wait_for_report()` holds the chunk back and keeps the sink fed with silence until a report covers audio written after the sink ran dry. The first `REPORT_WAIT_BURST_MS` go out at once, so that a sink that takes a period at a time finds a whole one: it would fill the rest of one up with silence its report does not show. What follows is written twice as fast as it plays, at most `REPORT_WAIT_SILENCE_MS` ahead of the reports, so that a sink that takes any amount does not have more than that to play before the audio. A sink that reports nothing for `REPORT_WAIT_LIMIT_US` is not waited for longer: playback goes on from the current time, and the next wait starts only once it has reported again. The same happens at a stream's start when the silence of INITIAL_SYNC has died away before the clock is measured. A seek keeps the wait going, within the same limits while its audio is on its way (`fill_underflow_silence()`), and the end of the stream ends it. A `stream/clear` with `from_timestamp` that takes the chunk away starts it over with the replacement: until that is there no silence is written, so no report could come.
+ - **TRANSFER_AUDIO** writes the PCM through `on_audio_output`, with continuous soft sync by way of `ContinuousSync`. When a hard sync inserted silence, it writes that first and then returns to SYNCHRONIZE_AUDIO to re-check the audio it held back.
+ 
+ A `stream/clear` (a seek) keeps the stream ACTIVE: the inner loop drops the chunk in hand, decoded or not, and discards the encoded audio up to the clear marker the protocol task appended (the latest one's, when several clears came together), keeps the decoder, playtime accounting and any codec header queued ahead of the marker, and re-enters INITIAL_SYNC, which resumes priming only if it had not finished and otherwise passes straight to LOAD_CHUNK. The next chunk then re-aligns under the alignment rules above. A clear that reaches the task in WAIT FOR CLIENT ACK discards the same way and keeps the held header, so the stream still starts on its acknowledgement.
+ 
+-What the sink holds from before the seek is the consumer's to drop: `cross_stream_boundary()` calls `on_stream_boundary()` between the last write from before the seek and the first after it, once per clear, and takes the frames the callback says it dropped off the newest runs of `QueuedAudio` and off what `SinkClock` counts as written. The next write is then due where the audio still playing ends, as long as the sink plays on without a gap. One left without audio may not: it fills the rest of its period up with silence, or was opened anew, and plays what follows later by that. So the filter starts over from its next report (see [Playback Progress](#playback-progress)). Averaged in, a few such steps of up to a period would pass for drift. The clear is not reported in WAIT FOR CLIENT ACK, where the sink holds nothing of this stream, only the tail of the one before. A `stream/end` that the task sees ahead of the clear before it does not hide it: the clears counted before the end are crossed on the way to IDLE. Those of a stream that ended before it ran are over with it: the task counts them as crossed, unreported, before it starts the next one.
++What the sink holds from before the seek is the consumer's to drop: `cross_stream_boundary()` calls `on_stream_boundary()` between the last write from before the seek and the first after it, once per clear, and takes the frames the callback says it dropped off the newest runs of `QueuedAudio` and off what `SinkClock` counts as written. The next write is then due where the audio still playing ends, as long as the sink plays on without a gap. One left without audio may not: it fills the rest of its period up with silence, or was opened anew, and plays what follows later by that. So the filter checks the reports that follow for it (see [Playback Progress](#playback-progress)): averaged in, a few such steps of up to a period would pass for drift. The clear is not reported in WAIT FOR CLIENT ACK, where the sink holds nothing of this stream, only the tail of the one before. A `stream/end` that the task sees ahead of the clear before it does not hide it: the clears counted before the end are crossed on the way to IDLE. Those of a stream that ended before it ran are over with it: the task counts them as crossed, unreported, before it starts the next one.
+ 
+ A `stream/clear` with `from_timestamp` replaces only the audio from that time on and leaves alignment alone: the protocol task has already returned the listed chunks from the cut on, and the inner loop drops what is left of the chunk it took before the clear, decoded or not, only if that chunk starts at or after the cut, then loads the next one. The kept audio plays on, and the replacement chunk, timestamped from the cut, lines up with where it ends. If the sink already took audio from past the cut, that audio plays and the next chunk's hard sync drops the start of the replacement up to where it ends, as roles/player/v1.md "stream/clear player" requires: the first chunk decoded at or after the cut is aligned against `HARD_SYNC_SETTLE_THRESHOLD_US`, so only an overlap within it is left to soft sync; an overlap past `HARD_SYNC_THRESHOLD_US` outside alignment is logged as a loss of sync, a sign that `required_lead_time_ms` does not cover the sink's buffer.
+ 
+ ### Playback Progress
+ 
+-The "will actually play" estimate is fed back from the audio sink. The consumer calls `notify_audio_played()` from its audio thread as frames are consumed; that merges into the sync task's playback-progress `ShadowSlot` (frame counts summed, latest finish timestamp kept), which the inner loop takes on every iteration, with only a brief lock on either side. One report gives the finish timestamp plus the duration of the frames still buffered in the sink, each at the sample rate it was written at (`QueuedAudio`), which carries whatever jitter the sink's position has: milliseconds for one that moves in ticks. `SinkClock` (`src/sink_clock.h`) averages it out with a Kalman filter over the sink's offset from the client clock and its drift. Only the sink's side is filtered, since the time filter already smooths the server's: a change there is acted on at once. An error the sink's reports carry on average passes for output delay and stays. Frames the sink dropped other than at a seek arrive the same way, from `notify_audio_dropped()`: the counts share the slot, and the inner loop books them out as `cross_stream_boundary()` does, with no report to `SinkClock`. A sink that runs dry reports nothing while it plays its own silence, so an estimate trailing the current time by more than `HARD_SYNC_THRESHOLD_US` is moved up to the current time, and the next report awaited (SYNCHRONIZE_AUDIO above).
++The "will actually play" estimate is fed back from the audio sink. The consumer calls `notify_audio_played()` from its audio thread as frames are consumed; that merges into the sync task's playback-progress `ShadowSlot` (frame counts summed, latest finish timestamp kept), which the inner loop takes on every iteration, with only a brief lock on either side. One report gives the finish timestamp plus the duration of the frames still buffered in the sink, each at the sample rate it was written at (`QueuedAudio`), which carries whatever jitter the sink's position has: milliseconds for one that moves in ticks. `SinkClock` (`src/sink_clock.h`) averages it out with a Kalman filter over the sink's offset from the client clock and its drift. Only the sink's side is filtered, since the time filter already smooths the server's: a change there is acted on at once. An error the sink's reports carry on average passes for output delay and stays. Frames the sink dropped other than at a seek arrive the same way, from `notify_audio_dropped()`: the counts share the slot, and the inner loop books them out as `cross_stream_boundary()` does, with no report to `SinkClock`. It then writes silence as long as the loss at once (`replace_lost_audio()`), ahead of the rest of the chunk in hand, so the audio is back in time within milliseconds, where soft sync would take seconds. If the sync thread was between two writes, the silence is where the audio breaks off, and the loss is heard once. Mostly the thread is in a write that waits for room, though. The sink then takes the audio of that write first, and the silence follows it, a second break at most the rest of that chunk behind the first. What the sink has no room for yet goes out once it has, unless the next chunk is judged first and makes up for it. That chunk is judged as after a hard sync either way. A loss within `HARD_SYNC_SETTLE_THRESHOLD_US` is left to soft sync, and one past the hard sync threshold, or while a hard sync still settles, to the next chunk's hard sync. A sink that runs dry reports nothing while it plays its own silence, so an estimate trailing the current time by more than `HARD_SYNC_THRESHOLD_US` is moved up to the current time, and the next report awaited (SYNCHRONIZE_AUDIO above).
+ 
+-The filter starts over from the next report, keeping the drift, when a stream starts, when the sink dropped audio and when it runs dry, there from the report that ends the wait (SYNCHRONIZE_AUDIO above). A report further off than `MAX_REPORT_ERROR_US` is ignored unless the ones after it agree for `OUTLIER_RUN_US`, as they do when the sink's latency changed. It is taken at once when it is off by more than jitter can be (`MAX_JITTER_US`). For `FRESH_US` after starting over, one off by more than `MAX_FRESH_ERROR_US` is too, since a sink's first reports can be off: one that fills the rest of a period up with silence reports the audio in it, and plays the audio after it later.
++The filter starts over from the next report, keeping the drift, when a stream starts and when the sink runs dry, there from the report that ends the wait (SYNCHRONIZE_AUDIO above). When the sink dropped audio, it does so only once a report shows that what follows plays later: a sink that plays on without a gap has moved nothing, and an estimate made anew from one report would be off by the jitter of that. Until `FRESH_US` after the first report of audio written since the drop, a report has to be off by more than `STEP_OVER_JITTER` times the mean error, and than `MIN_DROP_STEP_US`, and so has the next one, close to it. One is enough alone if it is off by more than twice as much and by more than `MAX_FRESH_ERROR_US`, since a smaller one may just be wrong. A step smaller than that is averaged in. Until a player has reported often enough for the mean error to be known (`MAX_UNLEARNED`), the next report starts the filter over. A report further off than `MAX_REPORT_ERROR_US` is ignored unless the ones after it agree for `OUTLIER_RUN_US`, as they do when the sink's latency changed. It is taken at once when it is off by more than jitter can be (`MAX_JITTER_US`). For `FRESH_US` after starting over, one off by more than `MAX_FRESH_ERROR_US` is too, since a sink's first reports can be off: one that fills the rest of a period up with silence reports the audio in it, and plays the audio after it later.
++
++A sink that skips a little audio, or fills in a little silence, changes its latency by less than `MAX_REPORT_ERROR_US`. Averaged in, the step would pass for drift for a minute, and soft sync would overshoot. So reports are taken for a step when they are off to one side by more than jitter for `STEP_RUN_US` and lie within jitter of their mean, jitter being `MIN_STEP_US` or `STEP_OVER_JITTER` times the sink's mean error, whichever is more. The filter then moves its offset to that mean, by `MAX_STEP_US` at most, and keeps the drift it had before the step. It does not start over, so playback stays in steady state and soft sync closes the error.
++
++A sink's position that moves in ticks can pass for a step too, but does so again and again. So of steps with less than `STEP_MEMORY_US` from one to the next, only the first `MAX_STEPS` are taken over, and the second only if it does not repeat the first (`STEP_BACK`): to the same side, as large, and with the averaged estimate amid the two, as the position runs back between its ticks. The others are averaged in, and so is the third step of a sink that does skip audio three times in a row. Starting over forgets earlier steps.
+ 
+ ### Sync Statistics
+ 
+@@ -154,7 +158,7 @@ The audio held has to come out where the audio ends or something else than its c
+ 
+ When the sink takes the last of its queue depends on its latency: it takes audio that long before it plays, a period at a time. The latency is measured (`SyncContext::sink_latency_us`). No audio plays sooner after its write than the latency, so the shortest time any took, by the estimate of `SinkClock`, is at least that. It is close to it, as the first write of a stream or after an underrun finds the queue empty. The audio held is written once that time, a period (`last_report_us`) and `PLAY_HELD_AHEAD_US` are all that is left until everything written has played, and dropped once less than that time is left. Until something is measured, and with a sink that reports nothing, it is written as soon as there is no chunk: too early costs what the last frames are off by, too late a gap.
+ 
+-A time counts once a report confirms it: one that has the audio played and is off the estimate by no more than usual jitter. A report that corrects the estimate, because it is off itself or because the sink stood still or lost audio, discards what was measured and not confirmed (`unheard_latency_us`), as later writes measure too. Until a first measurement is confirmed, the one at hand is used, and every correction of the estimate shifts it: only the first write found the queue empty, so it cannot be measured again. A new stream and an underrun start the measurement over.
++A time counts once a report confirms it: one that has the audio played and is off the estimate by no more than usual jitter. A report that corrects the estimate, because it is off itself, because the sink stood still or lost audio, or because it ends a small step of the latency, discards what was measured and not confirmed (`unheard_latency_us`), as later writes measure too. Until a first measurement is confirmed, the one at hand is used, and every correction of the estimate shifts it: only the first write found the queue empty, so it cannot be measured again. A new stream and an underrun start the measurement over.
+ 
+ The latency can still be wrong. If the sink stands still before the first measurement is confirmed, it is too long by that much until the next stream or underrun, or until a later write measures less, and the audio held is written early, in the middle of the audio, whenever the sink has no more than about that left. If the sink loses audio before then, or if its latency grows while it plays on, it is too short until the next stream or underrun, and the audio held at the end of the stream plays after a gap.
+ 
+diff --git a/src/sink_clock.cpp b/src/sink_clock.cpp
+index 1b08097b6e15fba3a70a434367457cd6d3db60fa..46d91e03e037c458335be9de6b0836680cdcfd68 100644
+--- a/src/sink_clock.cpp
++++ b/src/sink_clock.cpp
+@@ -46,6 +46,54 @@ static constexpr double MAX_JITTER_US = 20000.0;
+ /// off, and averaged in, such an error would take seconds to go.
+ static constexpr int64_t FRESH_US = 250000;
+ static constexpr double MAX_FRESH_ERROR_US = 1000.0;
++/// The least error that shows, after the output dropped audio, that it plays later than before:
++/// what the sync task then leaves to soft sync (HARD_SYNC_SETTLE_THRESHOLD_US, sync_task.cpp). Less
++/// than MIN_STEP_US, since a step is likely after a drop and does not count toward MAX_STEPS.
++static constexpr double MIN_DROP_STEP_US = 100.0;
++/// The audio written before a drop has played once a report is past its end by more than this. The
++/// duration queued is cut off to whole microseconds for each sample rate in it. Less than a frame.
++static constexpr double MAX_QUEUED_ROUNDING_US = 4.0;
++/// The mean error is known once INITIAL_JITTER_US makes up no more than this of it, after 9
++/// reports. The rest then stands for the output's own jitter, so steps show long before
++/// INITIAL_JITTER_US is forgotten.
++static constexpr double MAX_UNLEARNED = 0.85;
++
++/// Reports off to one side for this long, each by less than MAX_REPORT_ERROR_US but by more than
++/// jitter, are a small step of the latency if they also lie within jitter of their mean: the output
++/// skipped a little audio or filled in silence. Averaged in, a step passes for drift for a minute,
++/// and soft sync, which makes up the drift, overshoots by about a third of it. Longer than
++/// OUTLIER_RUN_US, since that can be four reports, and four agree by chance when an output that was
++/// steady starts to jitter. With reports 84 ms apart or more it is four again, and no better.
++static constexpr int64_t STEP_RUN_US = 250000;
++/// An error up to this is jitter however steady the output is. A step this small overshoots little
++/// when averaged in, and to take it over would use up MAX_STEPS.
++static constexpr double MIN_STEP_US = 400.0;
++/// An error up to this many times the mean error is jitter, too. Random jitter is past 4 times in
++/// one of 700 reports once the mean error is learned; until then only STEP_RUN_US keeps a run of it
++/// from being a step.
++static constexpr double STEP_OVER_JITTER = 4.0;
++/// Weight of one report in the mean error: about the last 50 count.
++static constexpr double JITTER_GAIN = 0.02;
++/// The most of a step taken over at once; the rest is averaged in. It has to stay below
++/// HARD_SYNC_THRESHOLD_US (sync_task.cpp), past which an error is closed by a cut until playback is
++/// in steady state. The 100 us in between are for the error there was before the step and for the
++/// jitter left in the mean of its reports.
++static constexpr double MAX_STEP_US = 4900.0;
++/// Steps are in a row if less than this passes from one to the next. To average a step in takes
++/// about as long, so a position that steps less often is off by no less averaged than followed.
++static constexpr int64_t STEP_MEMORY_US = 60000000;
++/// The most steps in a row taken over; further ones are averaged in. An output's latency seldom
++/// steps, while a position that moves in ticks, almost in time with the reports, does so again and
++/// again. An output that does skip audio a third time is taken for one.
++static constexpr uint32_t MAX_STEPS = 2;
++/// How far a second step in a row has to repeat the first to be such a position's. It goes to the
++/// same side and is at least this share as large, ticks being of one size. And the larger of the
++/// two ends closer to the averaged estimate than this share of its size: the position runs back
++/// between its ticks, so that estimate is amid them. Ticks up to 5 s apart mostly end closer;
++/// slower ones are left to MAX_STEPS. After a step of the output's latency it is 0.86 or more,
++/// whatever the second is like, if the first came 8 s after a stream start or later and reports
++/// are no more than 43 ms apart.
++static constexpr double STEP_BACK = 0.85;
+ 
+ // ============================================================================
+ // Public API
+@@ -60,11 +108,23 @@ void SinkClock::remove_written(uint32_t frames, uint32_t sample_rate) {
+     this->written_us_ -=
+         static_cast<double>(frames) * static_cast<double>(US_PER_SECOND) / sample_rate;
+     this->dropped_ = true;
++    this->dropped_at_us_ = this->written_us_;
++    this->suspect_.set = false;
+ }
+ 
+ bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
++    this->stepped_ = false;
+     const double measured_us = static_cast<double>(finish_us + queued_us) - this->written_us_;
+-    if (!this->seeded_ || this->dropped_) {
++    const bool jitter_known = this->unlearned_ <= MAX_UNLEARNED;
++    if (this->dropped_ && this->written_us_ - static_cast<double>(queued_us) >
++                              this->dropped_at_us_ + MAX_QUEUED_ROUNDING_US) {
++        // The first report of audio written after the drop. Those of audio from before it, which
++        // may still come, mostly do not show yet what the drop did.
++        this->dropped_ = false;
++        this->drop_checked_until_us_ = finish_us + FRESH_US;
++        this->seeded_ = this->seeded_ && jitter_known;
++    }
++    if (!this->seeded_) {
+         this->seed(measured_us, finish_us);
+         this->started_us_ = finish_us;
+         return true;
+@@ -75,13 +135,21 @@ bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
+                       static_cast<double>(US_PER_SECOND);
+     this->last_report_us_ = std::max(this->last_report_us_, finish_us);
+     this->offset_us_ += this->drift_ppm_ * dt;
++    this->averaged_offset_us_ += this->averaged_drift_ppm_ * dt;
+     this->offset_var_ +=
+         dt * (2.0 * this->offset_drift_cov_ + dt * this->drift_var_ + OFFSET_NOISE);
+     this->offset_drift_cov_ += dt * this->drift_var_;
+     this->drift_var_ += dt * DRIFT_NOISE;
+ 
+     const double error_us = measured_us - this->offset_us_;
+-    if (finish_us - this->started_us_ < FRESH_US && std::abs(error_us) > MAX_FRESH_ERROR_US) {
++    if (jitter_known && (this->dropped_ || finish_us < this->drop_checked_until_us_)) {
++        // The first of these reports may have been off into the future.
++        this->drop_checked_until_us_ = std::min(this->drop_checked_until_us_, finish_us + FRESH_US);
++        if (this->delayed_by_drop(measured_us, finish_us)) {
++            return true;
++        }
++    } else if (finish_us - this->started_us_ < FRESH_US &&
++               std::abs(error_us) > MAX_FRESH_ERROR_US) {
+         // Still counted from the start, so that an output whose jitter is as large settles too. One
+         // whose reports go past MAX_JITTER_US, or keep past MAX_REPORT_ERROR_US for OUTLIER_RUN_US,
+         // starts over each time all the same, and is fresh for most of it. A start in the future is
+@@ -90,11 +158,26 @@ bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
+         this->seed(measured_us, finish_us);
+         return true;
+     }
+-    if (std::abs(error_us) > MAX_REPORT_ERROR_US) {
++    const bool far = std::abs(error_us) > MAX_REPORT_ERROR_US;
++    const double most_jitter_us = std::max(MIN_STEP_US, STEP_OVER_JITTER * this->jitter_us_);
++    if (far || std::abs(error_us) > most_jitter_us) {
+         const bool late = error_us > 0.0;
+         if (this->outliers_.count == 0 || this->outliers_.late != late) {
+-            this->outliers_ = {
+-                .offset_sum_us = 0.0, .first_us = finish_us, .count = 0, .late = late};
++            this->outliers_ = {.offset_sum_us = 0.0,
++                               .offset_us = this->offset_us_,
++                               .drift_ppm = this->drift_ppm_,
++                               .first_us = finish_us,
++                               .count = 0,
++                               .late = late,
++                               .far = far};
++        } else if (this->outliers_.far != far ||
++                   (!far && std::abs(measured_us - this->outliers_.offset_sum_us /
++                                                       this->outliers_.count) > most_jitter_us)) {
++            // A new run, but the estimate has the last one averaged in: the one before that stays.
++            this->outliers_.offset_sum_us = 0.0;
++            this->outliers_.first_us = finish_us;
++            this->outliers_.count = 0;
++            this->outliers_.far = far;
+         }
+         this->outliers_.offset_sum_us += measured_us;
+         ++this->outliers_.count;
+@@ -103,23 +186,36 @@ bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
+             this->started_us_ = finish_us;
+             return true;
+         }
+-        if (finish_us - this->outliers_.first_us >= OUTLIER_RUN_US) {
++        const int64_t agreed_us = finish_us - this->outliers_.first_us;
++        if (far && agreed_us >= OUTLIER_RUN_US) {
+             this->seed(this->outliers_.offset_sum_us / this->outliers_.count, finish_us);
+             this->started_us_ = finish_us;
+             return true;
+         }
+-        return false;
++        if (far) {
++            return false;
++        }
++        this->stepped_ = agreed_us >= STEP_RUN_US;
++    } else {
++        this->outliers_.count = 0;
++        this->jitter_us_ += JITTER_GAIN * (std::abs(error_us) - this->jitter_us_);
++        this->unlearned_ *= 1.0 - JITTER_GAIN;
+     }
+-    this->outliers_.count = 0;
+ 
+     // Update
+     const double offset_gain = this->offset_var_ / (this->offset_var_ + REPORT_VAR);
+     const double drift_gain = this->offset_drift_cov_ / (this->offset_var_ + REPORT_VAR);
+     this->offset_us_ += offset_gain * error_us;
+     this->drift_ppm_ += drift_gain * error_us;
++    const double averaged_error_us = measured_us - this->averaged_offset_us_;
++    this->averaged_offset_us_ += offset_gain * averaged_error_us;
++    this->averaged_drift_ppm_ += drift_gain * averaged_error_us;
+     this->drift_var_ -= drift_gain * this->offset_drift_cov_;
+     this->offset_var_ *= 1.0 - offset_gain;
+     this->offset_drift_cov_ *= 1.0 - offset_gain;
++    if (this->stepped_) {
++        this->take_step(finish_us);
++    }
+     return false;
+ }
+ 
+@@ -136,7 +232,8 @@ int64_t SinkClock::playtime_us() const {
+ 
+ bool SinkClock::fresh() const {
+     return this->seeded_ &&
+-           (this->dropped_ || this->last_report_us_ - this->started_us_ < FRESH_US);
++           (this->dropped_ || this->last_report_us_ < this->drop_checked_until_us_ ||
++            this->last_report_us_ - this->started_us_ < FRESH_US);
+ }
+ 
+ void SinkClock::restart(int64_t playtime_us) {
+@@ -150,12 +247,65 @@ void SinkClock::restart(int64_t playtime_us) {
+ 
+ void SinkClock::seed(double offset_us, int64_t time_us) {
+     this->offset_us_ = offset_us;
++    this->averaged_offset_us_ = offset_us;
+     this->offset_var_ = REPORT_VAR;
+     this->offset_drift_cov_ = 0.0;
+     this->last_report_us_ = time_us;
+     this->outliers_.count = 0;
++    this->steps_.count = 0;
++    this->suspect_.set = false;
+     this->seeded_ = true;
+-    this->dropped_ = false;
++}
++
++bool SinkClock::delayed_by_drop(double measured_us, int64_t time_us) {
++    const double known_jitter_us =
++        (this->jitter_us_ - this->unlearned_ * INITIAL_JITTER_US) / (1.0 - this->unlearned_);
++    const double explained_us = std::max(MIN_DROP_STEP_US, STEP_OVER_JITTER * known_jitter_us);
++    if (this->suspect_.set && std::abs(measured_us - this->suspect_.measured_us) <= explained_us &&
++        std::abs(measured_us - this->suspect_.offset_us) > explained_us) {
++        // The first of the two was averaged in, which took part of the step for drift.
++        this->drift_ppm_ = this->suspect_.drift_ppm;
++        this->averaged_drift_ppm_ = this->suspect_.drift_ppm;
++        this->seed((this->suspect_.measured_us + measured_us) / 2.0, time_us);
++        return true;
++    }
++    const double error_us = measured_us - this->offset_us_;
++    if (std::abs(error_us) > std::max(2.0 * explained_us, MAX_FRESH_ERROR_US)) {
++        // As such a report does at any other time (report())
++        const bool changed =
++            std::abs(error_us) > MAX_JITTER_US && time_us - this->started_us_ >= FRESH_US;
++        this->started_us_ = changed ? time_us : std::min(this->started_us_, time_us);
++        this->seed(measured_us, time_us);
++        return true;
++    }
++    this->suspect_ = {.measured_us = measured_us,
++                      .offset_us = this->offset_us_,
++                      .drift_ppm = this->drift_ppm_,
++                      .set = std::abs(error_us) > explained_us};
++    return false;
++}
++
++void SinkClock::take_step(int64_t time_us) {
++    const double offset_us = this->outliers_.offset_sum_us / this->outliers_.count;
++    const double step_us = offset_us - this->offset_us_;
++    this->outliers_.count = 0;
++    if (time_us - this->steps_.last_us >= STEP_MEMORY_US) {
++        this->steps_.count = 0;
++    }
++    const double last_step_us = this->steps_.size_us;
++    const double larger_us = std::abs(step_us) > std::abs(last_step_us) ? step_us : last_step_us;
++    const bool back = this->steps_.count > 0 && step_us / last_step_us >= STEP_BACK &&
++                      std::abs(this->offset_us_ + larger_us - this->averaged_offset_us_) <
++                          STEP_BACK * std::abs(larger_us);
++    if (back || this->steps_.count >= MAX_STEPS) {
++        this->offset_us_ = this->averaged_offset_us_;
++        this->drift_ppm_ = this->averaged_drift_ppm_;
++    } else {
++        this->offset_us_ = std::clamp(offset_us, this->outliers_.offset_us - MAX_STEP_US,
++                                      this->outliers_.offset_us + MAX_STEP_US);
++        this->drift_ppm_ = this->outliers_.drift_ppm;
++    }
++    this->steps_ = {.size_us = step_us, .last_us = time_us, .count = this->steps_.count + 1};
+ }
+ 
+ }  // namespace sendspin
+diff --git a/src/sink_clock.h b/src/sink_clock.h
+index 76566191b23c98c5767bb900938dbafbd16c22d7..b8cac0bfeedb63126d3eb555ac8d67a3475d3121 100644
+--- a/src/sink_clock.h
++++ b/src/sink_clock.h
+@@ -27,8 +27,10 @@ namespace sendspin {
+  *
+  * Tracks two numbers: the offset between the client clock and the audio written, and the drift,
+  * how fast that offset grows because the output's clock runs slow. One report carries whatever
+- * jitter the output's position has, up to milliseconds; the estimate averages it out. Only the
+- * output's clock is filtered: the server's has its own filter (SendspinTimeFilter).
++ * jitter the output's position has, up to milliseconds; the estimate averages it out. An output
++ * that skips audio changes its latency instead, by a step that reports agree on: the estimate takes
++ * that over and keeps the drift. Only the output's clock is filtered: the server's has its own
++ * filter (SendspinTimeFilter).
+  *
+  * Usage:
+  * 1. Call add_written() with every write the output accepted, and remove_written() with what it
+@@ -49,17 +51,20 @@ public:
+     void add_written(uint32_t frames, uint32_t sample_rate);
+ 
+     /// @brief Takes back `frames` of add_written() that the output dropped unplayed: the next audio
+-    /// written plays that much earlier. The offset stays until the next report, which starts the
+-    /// estimate over: an output left without audio fills its period up with silence, or was opened
+-    /// anew, and plays all that follows later by that. The drift stays.
++    /// written plays that much earlier. An output left without audio may play all that follows
++    /// later, since it fills its period up with silence or was opened anew. So for a while the
++    /// estimate starts over once reports are off it by more than the output's jitter explains. If
++    /// none is, the drop leaves it as it is.
+     void remove_written(uint32_t frames, uint32_t sample_rate);
+ 
+     /// @brief Takes a playback report
+     /// @param finish_us Client time the played audio finishes at.
+     /// @param queued_us Duration of the audio written and not yet reported played, 0 for an output
+     ///        that reports each write as it takes it.
+-    /// @return Whether the estimate started over from it: it was the first, also since the output
+-    ///         dropped audio, the output's latency changed, or an estimate only just made was off.
++    /// @return Whether the estimate started over from it: it was the first, the output plays later
++    ///         since it dropped audio, its latency changed by a lot, or an estimate only just made
++    ///         was off. The estimate takes over a small step without (stepped()), for soft sync to
++    ///         close.
+     bool report(int64_t finish_us, int64_t queued_us);
+ 
+     /// @brief Client time the next audio written plays at
+@@ -76,16 +81,23 @@ public:
+         return this->seeded_;
+     }
+ 
+-    /// @brief Whether the estimate has only just started over, and is still put right at once by a
+-    /// report off it, or the next report starts it over
++    /// @brief Whether the estimate has only just started over, or the output dropped audio and few
++    /// reports have come of what was written since: a report off it still puts it right at once
+     bool fresh() const;
+ 
+-    /// @brief Whether the last report was off the estimate by more than usual jitter without moving
+-    /// it: the next ones tell whether it stands alone or the output's latency changed
++    /// @brief Whether the last report was off the estimate by more than usual jitter: the next ones
++    /// tell whether it stands alone or the output's latency changed
+     bool in_doubt() const {
+         return this->outliers_.count > 0;
+     }
+ 
++    /// @brief Whether the last report ended a small step of the output's latency: the estimate
++    /// moved at once, to where the step ends or, if it is to be averaged in, back to the averaged
++    /// one. What was measured with the estimate before is off by as much.
++    bool stepped() const {
++        return this->stepped_;
++    }
++
+     /// @brief How fast the output falls behind the client clock, in parts per million; negative
+     /// for an output that runs fast
+     double drift_ppm() const {
+@@ -93,41 +105,85 @@ public:
+     }
+ 
+     /// @brief Takes `playtime_us` as the time the next audio written plays at until a report says
+-    /// otherwise, for an output that stopped keeping to the estimate. Keeps the drift.
++    /// otherwise, for an output that stopped keeping to the estimate. Keeps the drift and what is
++    /// known of the reports' jitter, and forgets earlier steps of the latency.
+     void restart(int64_t playtime_us);
+ 
+ private:
+     /// @brief Takes `offset_us`, measured at `time_us`, as the offset, forgetting the earlier one
+     void seed(double offset_us, int64_t time_us);
+ 
++    /// @brief Whether the report `measured_us` of `time_us`, soon after a drop, shows that the
++    /// output plays later since: the estimate has started over from it then
++    bool delayed_by_drop(double measured_us, int64_t time_us);
++
++    /// @brief Takes the reports in outliers_, the last at `time_us`, for a small step of the
++    /// output's latency: the offset is theirs and the drift the one before them. Averages them in
++    /// instead if they are how the output's position moves.
++    void take_step(int64_t time_us);
++
+     // Struct fields
+-    /// Reports in a row off the estimate by more than MAX_REPORT_ERROR_US on one side
++    /// Reports in a row off the estimate on one side, each by more than MAX_REPORT_ERROR_US (far)
++    /// or each by less, but more than jitter, and within jitter of their mean
+     struct {
+         double offset_sum_us{0.0};
++        // The estimate before the output left it
++        double offset_us{0.0};
++        double drift_ppm{0.0};
+         int64_t first_us{0};
+         uint32_t count{0};
+         bool late{false};
++        bool far{false};
+     } outliers_;
+ 
++    /// Small steps in a row with less than STEP_MEMORY_US from one to the next
++    struct {
++        double size_us{0.0};  // Of the last, from the estimate to its reports
++        int64_t last_us{0};
++        uint32_t count{0};
++    } steps_;
++
++    /// The last report soon after a drop, if it was off the estimate by more than jitter explains
++    /// but not by so much that it proves a step alone
++    struct {
++        double measured_us{0.0};
++        // The estimate before it
++        double offset_us{0.0};
++        double drift_ppm{0.0};
++        bool set{false};
++    } suspect_;
++
+     // 64-bit fields
+     double written_us_{0.0};  // Audio written so far; a double, so no write's rounding adds up
+     double offset_us_{0.0};   // When audio plays, less the audio written before it
+     double drift_ppm_{0.0};   // Growth of offset_us_, in us per second
+-    // Covariance of offset_us_ and drift_ppm_
++    // The two with every small step averaged in
++    double averaged_offset_us_{0.0};
++    double averaged_drift_ppm_{0.0};
++    double jitter_us_{INITIAL_JITTER_US};  // Mean size of the reports' errors, outliers aside
++    double unlearned_{1.0};                // The share of INITIAL_JITTER_US in it
++    double dropped_at_us_{0.0};            // written_us_ after the last drop
++    // Covariance of offset_us_ and drift_ppm_, and of the averaged two
+     double offset_var_{0.0};
+     double offset_drift_cov_{0.0};
+     double drift_var_{INITIAL_DRIFT_VAR};
+     int64_t last_report_us_{0};
+     int64_t started_us_{0};  // When the estimate last started over, corrections to it in the first
+                              // FRESH_US aside
++    int64_t drop_checked_until_us_{0};  // Until when reports show what the last drop did
+ 
+     // 8-bit fields
+     bool seeded_{false};   // offset_us_ comes from a report
+-    bool dropped_{false};  // The output dropped audio since the last report
++    bool dropped_{false};  // No report has come yet of audio written after the last drop
++    bool stepped_{false};  // See stepped()
+ 
+     /// Variance of the drift before any report, (10 ppm)^2: a drift past it is learned in seconds
+     /// all the same, while a higher one takes the first reports' jitter for drift.
+     static constexpr double INITIAL_DRIFT_VAR = 100.0;
++    /// Mean error taken for granted before any report, that of a position good to a few
++    /// milliseconds: a steady output is known within seconds, while the jitter of another would
++    /// pass for steps until it is.
++    static constexpr double INITIAL_JITTER_US = 1000.0;
+ };
+ 
+ }  // namespace sendspin
+diff --git a/src/sync_task.cpp b/src/sync_task.cpp
+index 56094abe13d31232fb28ac70551c74af305dbf4a..0cc667c7f4dfa1c1b4d2dc3690564154ab165cf1 100644
+--- a/src/sync_task.cpp
++++ b/src/sync_task.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -243,6 +244,13 @@ static uint32_t nearest_frames(int64_t duration_us, uint32_t sample_rate) {
+         static_cast<uint64_t>(US_PER_SECOND));
+ }
+ 
++/// @brief The error past which audio in sync is put right by a hard sync. In steady state a jump
++/// would be heard, so more is left to soft sync.
++static int64_t hard_sync_threshold_us(const SyncContext& sync_context) {
++    return sync_context.undisturbed_us < STEADY_STATE_AFTER_US ? HARD_SYNC_THRESHOLD_US
++                                                               : HARD_SYNC_STEADY_THRESHOLD_US;
++}
++
+ /// @brief While a report is awaited (SyncTask::wait_for_report()), the frames written since the
+ /// sink ran dry
+ static uint32_t awaited_frames(const SyncContext& sync_context) {
+@@ -263,6 +271,7 @@ static std::optional<int64_t> known_sink_latency(const SyncContext& sync_context
+ 
+ /// @brief Takes a playback report into account for the sink's latency
+ /// @param corrected_us How much later the report put the playtime estimate if it started that over
++///        or ended a small step
+ static void judge_unheard_latency(SyncContext& sync_context, uint32_t frames_played,
+                                   std::optional<int64_t> corrected_us) {
+     sync_context.unheard_latency_frames -=
+@@ -277,8 +286,8 @@ static void judge_unheard_latency(SyncContext& sync_context, uint32_t frames_pla
+             sync_context.unheard_latency_us.reset();
+         }
+     } else if (sync_context.sink_latency_us.has_value()) {
+-        // Measured by an estimate that was off or on a sink that stood still; later writes measure
+-        // as well.
++        // Measured by an estimate that was off, before a small step or on a sink that stood still;
++        // later writes measure as well.
+         sync_context.unheard_latency_us.reset();
+     } else {
+         // The first write found the sink empty, and no later one will.
+@@ -600,8 +609,9 @@ SyncTaskState SyncTask::handle_load_chunk(SyncContext& sync_context) {
+ }
+ 
+ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
+-    // Pending here is only what fill_underflow_silence() had left when the chunk arrived. Written
+-    // now, it would go out ahead of audio placed without it, and make that late.
++    // Pending here is only what fill_underflow_silence() or replace_lost_audio() had left when the
++    // chunk arrived. Written now, it would go out ahead of audio placed without it, and make that
++    // late. What a loss still lacks is part of the chunk's error.
+     sync_context.silence_remaining = 0;
+ 
+     if (sync_context.report_wait_ends_us != 0) {
+@@ -647,13 +657,9 @@ SyncTaskState SyncTask::handle_synchronize_audio(SyncContext& sync_context) {
+     // Predicted error: positive means chunk should play later than our current buffer endpoint
+     int64_t raw_error = sync_context.decoded_timestamp - next_playtime_us(sync_context);
+ 
+-    // In steady state a jump would be heard, so more is left to soft sync.
+-    const int64_t settled_threshold = sync_context.undisturbed_us < STEADY_STATE_AFTER_US
+-                                          ? HARD_SYNC_THRESHOLD_US
+-                                          : HARD_SYNC_STEADY_THRESHOLD_US;
+     // Tighter while settling after a hard sync, or during initial sync, to end up well aligned
+-    int64_t active_threshold =
+-        sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US : settled_threshold;
++    int64_t active_threshold = sync_context.hard_syncing ? HARD_SYNC_SETTLE_THRESHOLD_US
++                                                         : hard_sync_threshold_us(sync_context);
+ 
+     if (raw_error > active_threshold || raw_error < -active_threshold) {
+         // The audio breaks off here, so soft sync gets no more to close than after any hard sync.
+@@ -1516,7 +1522,7 @@ void SyncTask::cross_stream_boundary(SyncContext& sync_context, uint32_t clear)
+ void SyncTask::book_out_dropped(SyncContext& sync_context, uint32_t dropped) {
+     // Booked as writes that never happened rather than as a report of frames played: a report
+     // carries a finish time, which these frames have none of, and SinkClock would take the step it
+-    // makes for jitter.
++    // makes for jitter or for one of the output's latency.
+     uint32_t remaining = dropped;
+     while (remaining > 0) {
+         const QueuedAudio::Run run = sync_context.queued_audio.take_newest(remaining);
+@@ -1533,6 +1539,40 @@ void SyncTask::book_out_dropped(SyncContext& sync_context, uint32_t dropped) {
+     sync_context.new_audio_client_playtime = sync_context.sink_clock.playtime_us();
+ }
+ 
++void SyncTask::replace_lost_audio(SyncContext& sync_context, uint32_t lost) {
++    const double before_us = sync_context.sink_clock.written_us();
++    book_out_dropped(sync_context, lost);
++    const double lost_us = before_us - sync_context.sink_clock.written_us();
++    if (sync_context.hard_syncing || lost_us <= HARD_SYNC_SETTLE_THRESHOLD_US) {
++        return;  // Less is left to soft sync
++    }
++    if (lost_us > hard_sync_threshold_us(sync_context)) {
++        // More is left to a hard sync, which goes by the sink's reports. It has to come even if the
++        // audio was late before, which hides some of the loss.
++        sync_context.hard_syncing = true;
++        return;
++    }
++    if constexpr (HAS_CONTINUOUS_SYNC) {
++        if (has_continuous_output(sync_context) &&
++            sync_context.continuous->output_info() != sync_context.current_stream_info) {
++            return;  // The end of the audio in the old format has to go out first
++        }
++    }
++    // Written now, the silence is ahead of the rest of the chunk in hand, which would play too
++    // early. That is where the audio breaks off, unless the loss came while a write waited for
++    // room: the sink has then taken the audio of that write first.
++    sync_context.silence_remaining = sync_context.current_stream_info.frames_to_bytes(
++        nearest_frames(std::llround(lost_us), sync_context.current_stream_info.get_sample_rate()));
++    size_t before = 0;
++    do {
++        before = sync_context.silence_remaining;
++        this->send_pending_silence(sync_context);
++    } while (sync_context.silence_remaining > 0 && sync_context.silence_remaining < before);
++    // What the sink has no room for yet goes out once it has, unless the next chunk is judged
++    // first and makes up for it. That chunk is judged as after a hard sync either way.
++    sync_context.hard_syncing = sync_context.silence_remaining > 0;
++}
++
+ uint32_t SyncTask::clear_of(void* marker) const {
+     const uint32_t count = this->clear_count_.load(std::memory_order_acquire);
+     return count - static_cast<uint16_t>(count - inbound_item_header(marker)->serial);
+@@ -1670,7 +1710,7 @@ void SyncTask::process_playback_progress(SyncContext& sync_context) {
+     PlaybackProgress playback_progress{};
+     if (this->playback_progress_slot_.take(playback_progress)) {
+         if (playback_progress.frames_dropped > 0) {
+-            book_out_dropped(sync_context, playback_progress.frames_dropped);
++            this->replace_lost_audio(sync_context, playback_progress.frames_dropped);
+         }
+         if (!playback_progress.played_reported) {
+             return;
+@@ -1723,13 +1763,14 @@ void SyncTask::process_playback_progress(SyncContext& sync_context) {
+             }
+         }
+ 
+-        const bool corrected =
++        const bool started_over =
+             sync_context.sink_clock.report(playback_progress.finish_timestamp, queued_us);
++        const bool corrected = started_over || sync_context.sink_clock.stepped();
+         judge_unheard_latency(sync_context, frames_played,
+                               corrected ? std::optional(sync_context.sink_clock.playtime_us() -
+                                                         sync_context.new_audio_client_playtime)
+                                         : std::nullopt);
+-        if (corrected) {
++        if (started_over) {
+             sync_context.undisturbed_us = 0;
+             sync_context.hard_syncing = true;
+         }
+diff --git a/src/sync_task.h b/src/sync_task.h
+index 6748fbc356110ada0808295f314f492c256f6689..c54fae8856a201cb5c7a845d2698232fad7d4e96 100644
+--- a/src/sync_task.h
++++ b/src/sync_task.h
+@@ -550,6 +550,10 @@ protected:
+     /// queued_audio and sink_clock, and updates new_audio_client_playtime
+     static void book_out_dropped(SyncContext& sync_context, uint32_t dropped);
+ 
++    /// @brief Books out `lost` frames that the output dropped other than at a seek, and writes
++    /// silence as long, so that the audio after it is in time
++    void replace_lost_audio(SyncContext& sync_context, uint32_t lost);
++
+     /// @brief Takes the error a chunk outside alignment was found with, and what soft sync makes of
+     /// it, into the statistics
+     static void note_judged(SyncContext& sync_context, int64_t error_us, double correction_ppm);
+diff --git a/tests/test_player_role.cpp b/tests/test_player_role.cpp
+index 12573e9b7b951044d02417d8b9f17c1043b3d428..04639dfa4b9a42e639cbf4306408e0c49d1e1a9c 100644
+--- a/tests/test_player_role.cpp
++++ b/tests/test_player_role.cpp
+@@ -59,10 +59,12 @@
+ #include <cstring>
+ #include <deque>
+ #include <functional>
++#include <iterator>
+ #include <memory>
+ #include <mutex>
+ #include <numbers>
+ #include <optional>
++#include <random>
+ #include <string>
+ #include <thread>
+ #include <tuple>
+@@ -3340,6 +3342,8 @@ struct PeriodOutput : PlayerRoleListener {
+     bool reports{true};
+     int wrong_reports{0};  // How many reports from now on are off by `wrong_us`
+     int64_t wrong_us{0};
++    int64_t jitter_us{0};  // Most that any report is off by, either way
++    std::mt19937 random{1};
+     bool drops_at_seek{false};
+     bool waits_for_period{false};  // Plays on after it dropped its queue only once it has a whole one
+     int64_t drop_takes_us{0};
+@@ -3377,7 +3381,9 @@ private:
+             this->wrong_reports -= this->wrong_reports > 0 ? 1 : 0;
+             this->task->notify_audio_played(
+                 static_cast<uint32_t>(frames),
+-                std::llround(plays_us + static_cast<double>(frames) * FRAME_US) + off_us);
++                std::llround(plays_us + static_cast<double>(frames) * FRAME_US) + off_us +
++                    static_cast<int64_t>(this->random() % (2 * this->jitter_us + 1)) -
++                    this->jitter_us);
+         }
+     }
+ 
+@@ -4245,6 +4251,181 @@ TEST_P(PlayerStartAlignment, AnOutputThatRanDryAtASeekIsWaitedFor) {
+     expect_in_sync(s);
+ }
+ 
++// An output that loses the end of its queue with no seek and plays on without a gap has only that to
++// make up for. Silence as long takes its place, so that alone is heard, also while soft sync closes
++// an error; up to 100 us is left to soft sync, and what is past its threshold to a hard sync, also
++// where the audio was late, so that less than that is off. The reports jitter as before, and none of
++// them moves the audio by a cut.
++TEST_P(PlayerStartAlignment, ALossInTheQueueCostsNoCutAfterIt) {
++    constexpr int LOSSES = 2;
++    // By then the end of the queue has played, and the silence after it.
++    constexpr double MADE_UP_US = 300'000;
++    struct Error {
++        int64_t step_us;  // Of the latency, half a second before the first loss
++        int64_t jitter_us;
++    };
++    enum class MadeUpBy : uint8_t { SOFT_SYNC, SILENCE, HARD_SYNC };
++    struct Row {
++        size_t lost_frames;
++        MadeUpBy by;
++        bool steady{false};
++    };
++    for (const Row row : {Row{4, MadeUpBy::SOFT_SYNC}, Row{5, MadeUpBy::SILENCE},
++                          Row{230, MadeUpBy::SILENCE}, Row{250, MadeUpBy::HARD_SYNC},
++                          Row{480, MadeUpBy::SILENCE, true}, Row{2'000, MadeUpBy::HARD_SYNC}}) {
++        const bool replaced = row.by == MadeUpBy::SILENCE;
++        for (const Error error : {Error{0, 0}, Error{3'000, 0}, Error{0, 3'000}}) {
++            SCOPED_TRACE(testing::Message() << row.lost_frames << " frames lost, jitter "
++                                            << error.jitter_us << " us, a step of " << error.step_us
++                                            << " us to close");
++            PlayedStream s(GetParam());
++            s.task.event_flags_.set(TASK_RUNNING);
++            s.output.jitter_us = error.jitter_us;
++            s.send_from(s.output.now_us + 400'000, 190);
++            ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.sent >= 50; }));
++            s.output.latency_us += error.step_us;
++            if (row.steady) {
++                s.context.undisturbed_us = 10'000'000;
++            }
++            std::vector<double> lost_us;
++            for (int loss = 1; loss <= LOSSES; ++loss) {
++                ASSERT_NO_FATAL_FAILURE(s.run_until([&] {
++                    return s.sent >= 75 * loss && s.output.queue.size() > 5'000;
++                }));
++                s.output.queue.resize(s.output.queue.size() - row.lost_frames);
++                s.task.notify_audio_dropped(static_cast<uint32_t>(row.lost_frames));
++                lost_us.push_back(static_cast<double>(s.output.now_us));
++            }
++            ASSERT_NO_FATAL_FAILURE(s.play_out());
++
++            const std::vector<PeriodOutput::Played> frames = s.heard(s.section);
++            int silences = 0;
++            for (size_t i = 1; i < frames.size(); ++i) {
++                const auto next = std::ranges::upper_bound(lost_us, frames[i].at_us);
++                if (next == lost_us.begin()) {
++                    continue;
++                }
++                const bool made_up = replaced || frames[i].at_us >= *std::prev(next) + MADE_UP_US;
++                if (!made_up && row.by == MadeUpBy::HARD_SYNC) {
++                    continue;
++                }
++                const double silent_frames =
++                    (frames[i].at_us - frames[i - 1].at_us) * PIECE_RATE / 1e6 - 1;
++                // A frame that soft sync blends where the index starts over is of no section.
++                const bool silent = silent_frames > 1.5;
++                const auto lost_frames = static_cast<double>(row.lost_frames);
++                silences += silent ? 1 : 0;
++                ASSERT_NEAR(silent_frames, silent && replaced ? lost_frames : 0, 1.1)
++                    << "after frame " << i;
++                if (!made_up) {
++                    continue;
++                }
++                ASSERT_NEAR(frames[i].index - frames[i - 1].index,
++                            silent ? 1 + lost_frames : 1, 1.5)
++                    << "after frame " << i;
++                // A hard sync closes the error there was before as well.
++                if (error.jitter_us == 0 && (row.by == MadeUpBy::HARD_SYNC ||
++                                             (replaced && error.step_us == 0))) {
++                    ASSERT_LE(std::abs(s.late_us(frames[i])), 100 + HALF_A_FRAME_US)
++                        << "at frame " << i;
++                }
++            }
++            EXPECT_EQ(silences, replaced ? LOSSES : 0);
++            if (error.jitter_us == 0 && error.step_us == 0) {
++                EXPECT_EQ(s.context.stats.hard_syncs,
++                          row.by == MadeUpBy::HARD_SYNC ? LOSSES : 0);
++            }
++        }
++    }
++}
++
++// If the output loses audio while a write waits for room, it takes the audio of that write first. The
++// silence as long as the loss comes behind that, at most the rest of a chunk after the gap. What
++// follows is in time, with no further cut.
++TEST_P(PlayerStartAlignment, ALossWhileAWriteWaitsIsMadeUpForBehindThatWrite) {
++    for (const size_t lost_frames : {48, 230, 480}) {
++        SCOPED_TRACE(testing::Message() << lost_frames << " frames lost");
++        PlayedStream s(GetParam());
++        s.task.event_flags_.set(TASK_RUNNING);
++        s.send_from(s.output.now_us + 400'000, 150);
++        ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.sent >= 75; }));
++        s.context.undisturbed_us = 10'000'000;  // In steady state, where 480 frames are replaced too
++        const double since_us = static_cast<double>(s.output.now_us);
++        bool lost = false;
++        s.output.on_write = [&, receive = s.output.on_write] {
++            receive();
++            if (!lost && s.output.queue.size() >= s.output.capacity) {
++                s.output.queue.resize(s.output.queue.size() - lost_frames);
++                s.task.notify_audio_dropped(static_cast<uint32_t>(lost_frames));
++                lost = true;
++            }
++        };
++        ASSERT_NO_FATAL_FAILURE(s.play_out());
++        ASSERT_TRUE(lost);
++
++        const std::vector<PeriodOutput::Played> frames = s.heard(s.section);
++        std::vector<double> missing_us;
++        std::vector<double> silent_us;
++        for (size_t i = 1; i < frames.size(); ++i) {
++            if (frames[i].at_us < since_us) {
++                continue;
++            }
++            const double missing = frames[i].index - frames[i - 1].index - 1;
++            const double silent = (frames[i].at_us - frames[i - 1].at_us) * PIECE_RATE / 1e6 - 1;
++            if (std::abs(missing) > 1.5) {
++                EXPECT_NEAR(missing, static_cast<double>(lost_frames), 1.5) << "at frame " << i;
++                missing_us.push_back(frames[i].at_us);
++            }
++            if (silent > 1.5) {
++                EXPECT_NEAR(silent, static_cast<double>(lost_frames), 1.1) << "at frame " << i;
++                silent_us.push_back(frames[i].at_us);
++            }
++            if (missing_us.size() == silent_us.size()) {
++                ASSERT_LE(std::abs(s.late_us(frames[i])), 100 + HALF_A_FRAME_US)
++                    << "at frame " << i;
++            }
++        }
++        ASSERT_EQ(missing_us.size(), 1U);
++        ASSERT_EQ(silent_us.size(), 1U);
++        EXPECT_GT(silent_us[0], missing_us[0]);
++        EXPECT_LE(silent_us[0] - missing_us[0],
++                  PlayedStream::CHUNK_US + static_cast<double>(lost_frames) * 1e6 / PIECE_RATE);
++        EXPECT_EQ(s.context.stats.hard_syncs, 0U);
++    }
++}
++
++// An output that lost audio and stands still takes only part of the silence in its place, and can
++// lose more before it takes the rest. All of it is made up for once it takes audio again.
++TEST_P(PlayerStartAlignment, SilenceForALossThatTheOutputDoesNotTakeIsNotForgotten) {
++    constexpr size_t LOST_FRAMES = 230;
++    for (const int losses : {1, 2}) {
++        SCOPED_TRACE(testing::Message() << losses << " losses");
++        PlayedStream s(GetParam());
++        s.task.event_flags_.set(TASK_RUNNING);
++        s.send_from(s.output.now_us + 400'000, 150);
++        ASSERT_NO_FATAL_FAILURE(
++            s.run_until([&] { return s.sent >= 75 && s.output.queue.size() > 5'000; }));
++        s.context.undisturbed_us = 10'000'000;
++        for (int loss = 0; loss < losses; ++loss) {
++            s.output.queue.resize(s.output.queue.size() - LOST_FRAMES);
++            s.task.notify_audio_dropped(LOST_FRAMES);
++            s.output.capacity = s.output.queue.size() + LOST_FRAMES / 3;
++            const int64_t until_us = s.output.now_us + 5'000;
++            ASSERT_NO_FATAL_FAILURE(s.run_until([&] { return s.output.now_us >= until_us; }));
++        }
++        s.output.capacity = PeriodOutput::CAPACITY_FRAMES;
++        // By then the queue has played, and what makes up for the losses.
++        const double made_up_us = static_cast<double>(s.output.now_us) + 300'000;
++        ASSERT_NO_FATAL_FAILURE(s.play_out());
++        for (const PeriodOutput::Played& frame : s.heard(s.section)) {
++            if (frame.at_us >= made_up_us) {
++                ASSERT_LE(std::abs(s.late_us(frame)), 100 + HALF_A_FRAME_US)
++                    << "at frame " << frame.index;
++            }
++        }
++    }
++}
++
+ // A stream/clear with from_timestamp takes the chunk in hand away while a report is awaited. No
+ // silence is written until the replacement arrives, so none of that time counts toward the limit: the
+ // replacement waits for a report like the chunk before it, however late it is, and starts in sync.
+@@ -5039,6 +5220,7 @@ void check_dropped_frames_leave_priming_unfinished(bool at_a_seek, SoftSyncMetho
+     BoundaryFixture f(method);
+     ASSERT_FALSE(testing::Test::HasFatalFailure());
+     f.context.initial_decode = true;
++    f.context.hard_syncing = true;
+     f.context.silence_remaining = 4 * 441;  // 10 ms
+     while (f.context.silence_remaining > 0) {
+         f.task.send_pending_silence(f.context);
+@@ -5490,6 +5672,34 @@ TEST_P(PlayerSoftSync, AFormatChangePlaysTheTailFirst) {
+     EXPECT_EQ(old_bytes, old_audio.pcm.size());
+ }
+ 
++// A loss while the end of the old format's audio waits for room puts no silence in the new format
++// ahead of it.
++TEST_P(PlayerSoftSync, ALossAtAFormatChangeKeepsTheFormatsInOrder) {
++    EncodedStream old_audio = tone_chunk(1200);
++    old_audio.start.params.sample_rate = 44100;
++    const EncodedStream new_audio = tone_chunk(PIECE_FRAMES, 1, 24);
++    LiveStream f(old_audio, GetParam());
++    f.send(old_audio);
++    f.run();
++    f.start_stream(new_audio);
++    f.send(new_audio);
++    f.sink.room = 0;
++    for (int i = 0; i < 10 && f.context.current_stream_info.get_sample_rate() != PIECE_RATE; ++i) {
++        f.step();
++    }
++    ASSERT_EQ(f.context.current_stream_info.get_sample_rate(), PIECE_RATE);
++    f.sink.room = SIZE_MAX;
++    f.task.notify_audio_dropped(100);
++    f.run();
++
++    bool in_new_format = false;
++    for (const RecordingSink::Write& write : f.sink.writes) {
++        in_new_format = in_new_format || write.format.sample_rate == PIECE_RATE;
++        EXPECT_EQ(write.format.sample_rate, in_new_format ? PIECE_RATE : 44100U);
++    }
++    EXPECT_TRUE(in_new_format);
++}
++
+ #ifdef SENDSPIN_ENABLE_CONTINUOUS_SYNC
+ // Between two samples at full scale the audio can be past it, and playing it at another rate puts
+ // frames there. sync_stats() counts them over the whole stream: neither a format change nor a
+@@ -5922,6 +6132,97 @@ TEST_P(PlayerSoftSync, ADisturbanceDoesNotChangeWhenTheLastFramesAreDue) {
+     }
+ }
+ 
++// The sink skips a few milliseconds, or fills in as much silence. Until its reports agree on that, a
++// latency measured before is not confirmed; then it is dropped, as the next writes measure too,
++// or moved with the estimate if it is the first. That holds for the third step in a row as well,
++// at which the estimate goes back to the one with every step averaged in: a first latency is
++// confirmed once the reports agree with that. A report that is off alone leaves it to the next.
++TEST_P(PlayerSoftSync, ASmallStepChangesTheLatencyMeasuredBeforeIt) {
++    constexpr int64_t MEASURED_US = 50'000'000;
++    constexpr int64_t KNOWN_US = 60'000'000;
++    struct Row {
++        const char* name;
++        std::optional<int64_t> known_us;  // The latency confirmed before
++        int64_t off_us;                   // Of `reports_off` reports from the one of the audio the
++        int reports_off;                  // latency was measured with
++        // The latency after 1 report, after the 6 that make a step, and after 5 s
++        std::optional<int64_t> confirmed_us[3];
++        int steps{0};  // As far, taken over before
++    };
++    const Row rows[] = {
++        {"Control: on time", KNOWN_US, 0, 0, {MEASURED_US, MEASURED_US, MEASURED_US}},
++        {"Control: on time, the first",
++         std::nullopt,
++         0,
++         0,
++         {MEASURED_US, MEASURED_US, MEASURED_US}},
++        {"one off", KNOWN_US, 4'000, 1, {KNOWN_US, MEASURED_US, MEASURED_US}},
++        {"later", KNOWN_US, 4'000, 100, {KNOWN_US, KNOWN_US, KNOWN_US}},
++        {"earlier", KNOWN_US, -4'000, 100, {KNOWN_US, KNOWN_US, KNOWN_US}},
++        {"later, the first",
++         std::nullopt,
++         4'000,
++         100,
++         {std::nullopt, std::nullopt, MEASURED_US + 4'000}},
++        {"earlier, the first",
++         std::nullopt,
++         -4'000,
++         100,
++         {std::nullopt, std::nullopt, MEASURED_US - 4'000}},
++        {"later for the third time", KNOWN_US, 2'000, 100, {KNOWN_US, KNOWN_US, KNOWN_US}, 2},
++        {"later for the third time, the first",
++         std::nullopt,
++         2'000,
++         100,
++         {std::nullopt, std::nullopt, MEASURED_US},
++         2},
++    };
++    const EncodedStream audio = tone_chunk(PIECE_FRAMES);
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        SlowSink f(audio, GetParam());
++        f.play(audio);
++        f.report();
++        SyncContext& context = f.context;
++        const AudioStreamInfo& info = context.current_stream_info;
++        const uint32_t frames = info.get_sample_rate() / 20;  // 50 ms
++        int64_t finish_us = context.new_audio_client_playtime;
++        const auto play_50_ms = [&](int64_t off_us) {
++            finish_us += 50'000;
++            f.task.track_sent_audio(context, info, info.frames_to_bytes(frames));
++            f.task.notify_audio_played(frames, finish_us + off_us);
++            f.task.process_playback_progress(context);
++        };
++        for (int i = 0; i < 300; ++i) {
++            play_50_ms(0);
++        }
++        for (int i = 0; i < row.steps; ++i) {
++            finish_us += row.off_us;
++            for (int j = 0; j < 20; ++j) {
++                play_50_ms(0);
++            }
++        }
++        context.sink_latency_us = row.known_us;
++        context.unheard_latency_us = MEASURED_US;
++        context.unheard_latency_frames = frames;
++        context.hard_syncing = false;
++        int reports = 0;
++        for (size_t i = 0; i < std::size(row.confirmed_us); ++i) {
++            for (const int until = std::array{1, 6, 100}[i]; reports < until; ++reports) {
++                play_50_ms(reports < row.reports_off ? row.off_us : 0);
++            }
++            SCOPED_TRACE(testing::Message() << "after " << reports << " reports");
++            ASSERT_EQ(context.sink_latency_us.has_value(), row.confirmed_us[i].has_value());
++            if (row.confirmed_us[i].has_value()) {
++                // What the estimate moves by while reports are averaged in is not made up.
++                EXPECT_NEAR(static_cast<double>(*context.sink_latency_us),
++                            static_cast<double>(*row.confirmed_us[i]), 1'000.0);
++            }
++        }
++        EXPECT_FALSE(context.hard_syncing);  // Left to soft sync
++    }
++}
++
+ // How long the sink takes to play what it is given is the least that was measured, but only of audio
+ // it took, and only until it runs empty: the next write measures again then. A write that waits for
+ // room takes nothing off it.
+diff --git a/tests/test_sink_clock.cpp b/tests/test_sink_clock.cpp
+index 14f0718210784e704c73e940e516fcf0d903e67d..948bdb75eefc63ec7230f6236835b698a6c123cd 100644
+--- a/tests/test_sink_clock.cpp
++++ b/tests/test_sink_clock.cpp
+@@ -28,6 +28,7 @@
+ #include <numbers>
+ #include <random>
+ #include <utility>
++#include <vector>
+ 
+ using sendspin::CorrectionRate;
+ using sendspin::SinkClock;
+@@ -38,11 +39,13 @@ constexpr uint32_t RATE = 48000;
+ constexpr double FRAME_US = 1e6 / RATE;
+ constexpr uint32_t CHUNK_FRAMES = 1200;  // 25 ms
+ constexpr double START_US = 1e12;        // Eleven days of uptime
++constexpr double HARD_SYNC_US = 5000.0;  // The sync task closes an error past this by a cut
+ 
+ enum class Jitter : uint8_t {
+     I2S,    // 15 us, an interrupt's timestamp
+     TICKS,  // The position moves every 4 ms, so a report is up to that late
+     NOISE,  // 1 ms, random
++    WIDE,   // Up to 4 ms either way, random
+ };
+ 
+ enum class Reports : uint8_t {
+@@ -59,7 +62,13 @@ public:
+ 
+     // What a report is off by on average: no filter can tell it from the output's own delay.
+     double bias_us() const {
+-        return this->jitter_ == Jitter::TICKS ? 2000.0 : 0.0;
++        return this->jitter_ == Jitter::TICKS ? 2000.0 : this->tick_us_ / 2.0;
++    }
++    // The position moves every `tick_us`, almost in step with the reports: each is off by a little
++    // more than the one before, and every `beat_us` by a tick less.
++    void beat(double tick_us, double beat_us) {
++        this->tick_us_ = tick_us;
++        this->beat_us_ = beat_us;
+     }
+     double now_us() const {
+         return this->now_us_;
+@@ -78,6 +87,14 @@ public:
+     void set_drift_ppm(double drift_ppm) {
+         this->drift_ppm_ = drift_ppm;
+     }
++    void set_jitter(Jitter jitter) {
++        this->jitter_ = jitter;
++    }
++    // Reports every `period_us` from now on, with the random numbers of `seed`.
++    void set_reports(double period_us, uint32_t seed) {
++        this->report_period_us_ = period_us;
++        this->random_.seed(seed);
++    }
+ 
+     void write(uint32_t frames, SinkClock& clock) {
+         clock.add_written(frames, RATE);
+@@ -115,8 +132,8 @@ private:
+                 clock.report(std::llround(finish_us + this->jitter_us()),
+                              std::llround(this->queued_frames_ * FRAME_US));
+             }
+-            // Every 15 ms, give or take 3%, so the reports do not keep step with the ticks.
+-            this->next_report_us_ += 15000.0 * (0.97 + 0.06 * this->uniform());
++            // Give or take 3%, so the reports do not keep step with the ticks.
++            this->next_report_us_ += this->report_period_us_ * (0.97 + 0.06 * this->uniform());
+         }
+         this->now_us_ = std::max(this->now_us_, until_us);
+     }
+@@ -128,6 +145,10 @@ private:
+                std::cos(2.0 * std::numbers::pi * this->uniform());
+     }
+     double jitter_us() {
++        return this->tick_us_ * std::fmod(this->next_report_us_ / this->beat_us_, 1.0) +
++               this->noise_us();
++    }
++    double noise_us() {
+         switch (this->jitter_) {
+             case Jitter::I2S:
+                 return 15.0 * this->normal();
+@@ -135,6 +156,8 @@ private:
+                 return this->reports_ == Reports::AS_WRITTEN
+                            ? 4000.0 * this->uniform()
+                            : std::fmod(this->next_report_us_, 4000.0);
++            case Jitter::WIDE:
++                return 4000.0 * (2.0 * this->uniform() - 1.0);
+             default:
+                 return 1000.0 * this->normal();
+         }
+@@ -146,6 +169,9 @@ private:
+     Reports reports_;
+     double drift_ppm_;
+     double queue_us_;
++    double tick_us_{0.0};
++    double beat_us_{1.0};
++    double report_period_us_{15000.0};
+     double playtime_us_{START_US};
+     double next_report_us_{START_US};
+     double now_us_{START_US};
+@@ -157,13 +183,21 @@ struct SoftSync {
+     void run(SimulatedSink& sink, double seconds) {
+         this->corrections = 0;
+         this->worst_error_us = 0.0;
++        this->earliest_us = 0.0;
++        this->latest_us = 0.0;
++        this->most_to_close_us = 0.0;
+         const double end_us = sink.now_us() + seconds * 1e6;
+         while (sink.now_us() < end_us) {
+             const double error_us = this->due_us - sink.playtime_us() - sink.bias_us();
+             this->worst_error_us = std::max(this->worst_error_us, std::abs(error_us));
+-            if (std::abs(error_us) > 1000.0) {
++            this->earliest_us = std::max(this->earliest_us, error_us);
++            this->latest_us = std::max(this->latest_us, -error_us);
++            if (std::abs(error_us) > this->good_us) {
+                 this->last_bad_us = sink.now_us();
+             }
++            const double to_close_us =
++                this->due_us - static_cast<double>(this->clock.playtime_us());
++            this->most_to_close_us = std::max(this->most_to_close_us, std::abs(to_close_us));
+             this->rate.judge(std::llround(this->due_us) - this->clock.playtime_us(),
+                              this->clock.drift_ppm() + this->server_drift_ppm,
+                              CorrectionRate::whole_frame_dead_band_us(RATE));
+@@ -187,6 +221,10 @@ struct SoftSync {
+     double server_drift_ppm{0.0};  // As the time filter has it
+     double due_us{0.0};
+     double worst_error_us{0.0};
++    double earliest_us{0.0};  // The most audio played ahead of time
++    double latest_us{0.0};    // The most it played behind
++    double most_to_close_us{0.0};  // The largest error the clock's estimate showed
++    double good_us{1000.0};   // An error up to this is not bad
+     double last_bad_us{0.0};
+     int corrections{0};
+ };
+@@ -232,7 +270,7 @@ TEST(SinkClock, SoftSyncMakesUpTheDriftAndLittleElse) {
+ 
+ // roles/player/v1.md "Correction quality": an error is closed within 10 s. The server's timeline
+ // moving is acted on at once, as only the output's reports are smoothed; the output's own latency
+-// changing is learned first, from a run of reports that agree when it is large.
++// changing is learned first, from a run of reports that agree.
+ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
+     struct Row {
+         const char* name;
+@@ -263,18 +301,178 @@ TEST(SinkClock, SoftSyncFollowsAChangeOnEitherSide) {
+     }
+ }
+ 
++// An output that skips a few milliseconds, or fills in as much silence, plays that much earlier or
++// later from then on, at the same rate as before. Averaged in, the step would pass for drift: soft
++// sync would make that up as well, and overshoot for a minute. A second step soon after is no
++// different, whatever its size, its side and the output's drift, unless it is the first over again
++// in a stream only just started: then it passes for a tick. A stream that starts has no step behind
++// it. No step up to 5 ms may show as an error past that, which the sync task would close by a cut.
++TEST(SinkClock, SoftSyncClosesAStepWithoutOvershooting) {
++    struct Row {
++        const char* name;
++        double step_us;
++        double after_s;         // Since the start, when a new output's drift is still being learned
++        double earlier_us{0.0};  // Of `earlier` steps before it, `gap_s` from one to the next
++        int earlier{0};
++        double gap_s{0.0};
++        double drift_ppm{13.0};
++        double early_us{0.0};  // By this much the audio was off already
++        bool restart{false};   // A stream starts after the earlier steps
++        double report_period_us{15'000.0};
++    };
++    const Row rows[] = {
++        {"Control: no step", 0.0, 8.0},
++        {"0.6 ms later, soon", 600.0, 8.0},
++        {"0.6 ms later", 600.0, 60.0},
++        {"1 ms later, soon", 1000.0, 8.0},
++        {"1 ms later", 1000.0, 60.0},
++        {"2 ms later, soon", 2000.0, 8.0},
++        {"2 ms later", 2000.0, 60.0},
++        {"3.9 ms later, soon", 3900.0, 8.0},
++        {"3.9 ms later", 3900.0, 60.0},
++        {"4.9 ms later, soon", 4900.0, 8.0},
++        {"4.9 ms later", 4900.0, 60.0},
++        {"3 ms earlier", -3000.0, 60.0},
++        {"3 ms again after 5 s", 3000.0, 20.0, 3000.0, 1, 5.0},
++        {"3 ms again after 30 s", 3000.0, 20.0, 3000.0, 1, 30.0},
++        {"3 ms again after 2 min", 3000.0, 20.0, 3000.0, 1, 120.0},
++        {"3 ms and back after 5 s", -3000.0, 20.0, 3000.0, 1, 5.0},
++        {"1 ms, 10 s after 3 ms", 1000.0, 8.0, 3000.0, 1, 10.0},
++        {"2.6 ms, 5 s after 3 ms", 2600.0, 8.0, 3000.0, 1, 5.0, 13.0, 0.0, false, 43'000.0},
++        {"1 ms later, 3 s after 3 ms earlier", 1000.0, 60.0, -3000.0, 1, 3.0, 13.0, 0.0, false,
++         43'000.0},
++        {"1 ms, 5 s after 4.5 ms in a stream just started", 1000.0, 4.0, 4500.0, 1, 5.0},
++        {"3 ms, 10 s after 2 ms in a stream just started", 3000.0, 4.0, 2000.0, 1, 10.0, 13.0, 0.0,
++         false, 43'000.0},
++        {"2.5 ms back, 5 s after 3 ms in a stream just started", -2500.0, 4.0, 3000.0, 1, 5.0},
++        {"3 ms for the third time in 2 min", 3000.0, 20.0, 3000.0, 2, 61.0},
++        {"3 ms after two of 0.2 ms", 3000.0, 20.0, 200.0, 2, 29.0},
++        {"1 ms again after 30 s, the drift back by as much", 1000.0, 20.0, 1000.0, 1, 30.0, -33.0},
++        {"3 ms after two of them before a stream start", 3000.0, 20.0, 3000.0, 2, 15.0, 13.0, 0.0,
++         true},
++        {"4.95 ms later, off by 60 us before", 4950.0, 8.0, 0.0, 0, 0.0, 13.0, 60.0},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        SimulatedSink sink(Jitter::I2S, row.drift_ppm, 300'000.0);
++        sink.set_reports(row.report_period_us, 1);
++        SoftSync sync;
++        sync.good_us = 100.0;
++        sync.start(sink, 300'000.0);
++        sync.run(sink, row.after_s);
++        for (int i = 0; i < row.earlier; ++i) {
++            sink.delay(row.earlier_us);
++            sync.run(sink, row.gap_s);
++        }
++        if (row.restart) {
++            sync.clock.restart(sync.clock.playtime_us());
++            sync.run(sink, row.gap_s);
++        }
++        sync.due_us -= row.early_us;
++        sink.delay(row.step_us);
++        const double stepped_us = sink.now_us();
++        const bool early = sync.due_us > sink.playtime_us();
++        sync.last_bad_us = stepped_us;
++        sync.run(sink, 100.0);
++        EXPECT_LE(early ? sync.latest_us : sync.earliest_us, 50.0);
++        EXPECT_LE(sync.last_bad_us - stepped_us, 15e6);
++        EXPECT_LE(sync.most_to_close_us, HARD_SYNC_US);
++        EXPECT_NEAR(sync.clock.drift_ppm(), row.drift_ppm, 2.0);
++    }
++}
++
++// An output whose position moves in ticks reports such steps too, one after another, while the
++// audio itself runs on. Followed, each would leave playback off by up to half a tick; averaged, by
++// a fraction of that. Slow ticks are followed at first, as two steps are. The position may run back
++// between the steps to where it was, or, when the ticks come from the client's clock, stand still
++// and have them add up to the drift.
++TEST(SinkClock, SoftSyncDoesNotFollowAPositionThatMovesInTicks) {
++    struct Row {
++        const char* name;
++        Jitter jitter;
++        double tick_us;
++        double beat_s;
++        double drift_ppm;
++        double settling_s;
++        double worst_us;
++    };
++    const Row rows[] = {
++        {"Control: no ticks", Jitter::I2S, 0.0, 1.0, 3.0, 60.0, 30.0},
++        {"1 ms, back every 20 s", Jitter::I2S, 1000.0, 20.0, 3.0, 60.0, 600.0},
++        {"1 ms, back every 20 s, for a drift of 13 ppm", Jitter::I2S, 1000.0, 20.0, 13.0, 60.0,
++         600.0},
++        {"1 ms, back every 20 s, from the third minute", Jitter::I2S, 1000.0, 20.0, 13.0, 120.0,
++         320.0},
++        {"4 ms, back every 5 s", Jitter::I2S, 4000.0, 5.0, 3.0, 60.0, 300.0},
++        {"1 ms, back every 3 s", Jitter::I2S, 1000.0, 3.0, 3.0, 60.0, 35.0},
++        {"1 ms, back every 2 s, from the start", Jitter::I2S, 1000.0, 2.0, 3.0, 0.0, 600.0},
++        {"4 ms, back every 3 s, from 10 s after it", Jitter::I2S, 4000.0, 3.0, 3.0, 10.0, 1300.0},
++        {"1 ms every 10 s, for a drift of 100 ppm", Jitter::I2S, -1000.0, 10.0, 100.0, 60.0, 200.0},
++        {"4 ms every 13 s, for a drift of 300 ppm", Jitter::I2S, -4000.0, 4000.0 / 300.0, 300.0,
++         60.0, 1000.0},
++        {"1 ms of noise", Jitter::NOISE, 0.0, 1.0, 3.0, 60.0, 200.0},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        SimulatedSink sink(row.jitter, row.drift_ppm, 300'000.0);
++        sink.beat(row.tick_us, row.beat_s * 1e6);
++        SoftSync sync;
++        sync.start(sink, 300'000.0);
++        sync.run(sink, row.settling_s);
++        sync.run(sink, 300.0);
++        EXPECT_LE(sync.worst_error_us, row.worst_us);
++    }
++}
++
++// The reports of a steady output may start to jitter, as those of a busy device do. Averaged, the
++// jitter leaves playback off by a fraction of it from the first second on; a few reports that
++// happen to be off to one side are no step.
++TEST(SinkClock, SoftSyncDoesNotFollowJitterThatSetsIn) {
++    struct Row {
++        const char* name;
++        Jitter jitter;
++        double report_period_us;
++        double worst_us;
++    };
++    const Row rows[] = {
++        {"Control: steady", Jitter::I2S, 15'000.0, 40.0},
++        {"up to 4 ms, every 15 ms", Jitter::WIDE, 15'000.0, 300.0},
++        {"up to 4 ms, every 43 ms", Jitter::WIDE, 43'000.0, 600.0},
++        {"1 ms, every 43 ms", Jitter::NOISE, 43'000.0, 250.0},
++    };
++    for (const Row& row : rows) {
++        for (uint32_t seed = 1; seed <= 20; ++seed) {
++            SCOPED_TRACE(testing::Message() << row.name << ", seed " << seed);
++            SimulatedSink sink(Jitter::I2S, 3.0, 300'000.0);
++            sink.set_reports(row.report_period_us, seed);
++            SoftSync sync;
++            sync.start(sink, 300'000.0);
++            sync.run(sink, 30.0);
++            sink.set_jitter(row.jitter);
++            sync.run(sink, 60.0);
++            EXPECT_LE(sync.worst_error_us, row.worst_us);
++        }
++    }
++}
++
+ // A report too far off to average in counts only when others agree for 100 ms, and then the
+ // estimate moves to their average at once. It counts alone when it is off by more than jitter can
+ // be, or when the estimate itself is only just made. Each report says whether it started the
+-// estimate over. Until the estimate moves or a report agrees with it, it is in doubt.
++// estimate over. Reports off by less are averaged in, and once they agree with each other for
++// 250 ms the estimate moves all the way too, up to 4.9 ms at once and with the drift it had before
++// them. It does not start over then: the caller would close the error with a cut. Until the
++// estimate moves or a report agrees with it, it is in doubt.
+ TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
+     struct Row {
+         const char* name;
+-        int64_t off_us[4];  // Of a report every 50 ms
++        std::vector<int64_t> off_us;  // Of a report every 50 ms
+         int64_t expected_us;
+         int starts{0};        // Times one of them started the estimate over
+         bool restart{false};  // After the first of them
+         bool in_doubt{false};
++        int on_time{5};  // Reports before them, besides the first
++        int steps{0};    // Times one of them ended a small step
++        double drift_ppm{0.0};  // Taken from them
+     };
+     const Row rows[] = {
+         {"Control: on time", {0, 0, 0, 0}, 0},
+@@ -283,37 +481,102 @@ TEST(SinkClock, AFarReportMovesTheEstimateOnlyWhenItIsNotJitter) {
+         {"far off, on time, far off", {10'000, 0, 0, 10'000}, 0, 0, false, true},
+         {"far off for 100 ms", {0, 10'000, 9'000, 11'000}, 10'000, 1},
+         {"early for 100 ms", {-10'000, -9'000, -11'000, -10'000}, -10'000, 1},
++        {"off by less, then far off for 100 ms",
++         {4'500, 9'000, 8'000, 10'000},
++         9'000,
++         1,
++         false,
++         false,
++         300,
++         0,
++         12.0},
+         {"far off right after a restart", {0, 0, 9'000, 9'000}, 9'000, 2, true},
+         {"one off by more than jitter", {0, 0, 0, 30'000}, 30'000, 1},
+         {"further each time", {0, 0, 40'000, 90'000}, 90'000, 2},
+         {"far off, then by more than jitter", {0, 0, 10'000, 30'000}, 30'000, 1},
++        {"one 2 ms off", {0, 0, 0, 2'000}, 0, 0, false, true, 300},
++        {"2 ms off on either side in turn", {2'000, -2'000, 2'000, -2'000}, 0, 0, false, true, 300},
++        {"2 ms off for 200 ms",
++         {2'000, 1'900, 2'100, 1'900, 2'100},
++         350,
++         0,
++         false,
++         true,
++         300,
++         0,
++         25.0},
++        {"2 ms off for 250 ms",
++         {2'000, 1'900, 2'100, 1'900, 2'100, 2'000},
++         2'000,
++         0,
++         false,
++         false,
++         300,
++         1},
++        {"2 ms off for 250 ms and on",
++         {2'000, 2'000, 2'000, 2'000, 2'000, 2'000, 2'000},
++         2'000,
++         0,
++         false,
++         false,
++         300,
++         1},
++        {"1 ms and 3 ms off in turn for 250 ms",
++         {1'000, 3'000, 1'000, 3'000, 1'000, 3'000},
++         400,
++         0,
++         false,
++         true,
++         300,
++         0,
++         30.0},
++        {"4.99 ms off, one of them 6 ms, then for 250 ms",
++         {4'990, 4'990, 6'000, 4'990, 4'990, 4'990, 4'990, 4'990, 4'990},
++         4'900,
++         0,
++         false,
++         false,
++         300,
++         1},
++        {"3 ms off for 250 ms, then 6 ms",
++         {3'000, 3'000, 3'000, 3'000, 3'000, 3'000, 6'000, 6'000, 6'000, 6'000, 6'000, 6'000},
++         6'000,
++         0,
++         false,
++         false,
++         300,
++         2},
+     };
+     for (const Row& row : rows) {
+         SCOPED_TRACE(row.name);
+         SinkClock clock;
+         clock.add_written(RATE, RATE);
++        constexpr int64_t QUEUED_US = 1'000'000;
+         int64_t finish_us = 1'000'000;
+-        int64_t queued_us = 1'000'000;
+         // Reports on time for longer than an estimate counts as only just made
+         const auto play_50_ms = [&](int64_t off_us) {
+             finish_us += 50'000;
+-            queued_us -= 50'000;
+-            return clock.report(finish_us + off_us, queued_us);
++            clock.add_written(RATE / 20, RATE);
++            return clock.report(finish_us + off_us, QUEUED_US);
+         };
+         EXPECT_TRUE(play_50_ms(0)) << "the first report";
+-        for (int i = 0; i < 5; ++i) {
++        for (int i = 0; i < row.on_time; ++i) {
+             EXPECT_FALSE(play_50_ms(0));
+         }
+         int starts = 0;
++        int steps = 0;
+         for (size_t i = 0; i < std::size(row.off_us); ++i) {
+             starts += play_50_ms(row.off_us[i]) ? 1 : 0;
++            steps += clock.stepped() ? 1 : 0;
+             if (row.restart && i == 0) {
+                 clock.restart(clock.playtime_us());
+             }
+         }
+         EXPECT_NEAR(static_cast<double>(clock.playtime_us()),
+-                    static_cast<double>(2'000'000 + row.expected_us), 100.0);
++                    static_cast<double>(finish_us + QUEUED_US + row.expected_us), 80.0);
++        EXPECT_NEAR(clock.drift_ppm(), row.drift_ppm, 6.0);
+         EXPECT_EQ(starts, row.starts);
++        EXPECT_EQ(steps, row.steps);
+         EXPECT_EQ(clock.in_doubt(), row.in_doubt);
+     }
+ }
+@@ -338,28 +601,198 @@ TEST(SinkClock, AFirstReportFromTheFutureDoesNotKeepItFresh) {
+     }
+ }
+ 
+-// The report after a drop starts the estimate over, so it is fresh from the drop on: until then it
+-// does not show what the output's silence added.
++// Until reports of what was written after a drop have shown whether the output plays it later, the
++// estimate is fresh: it may start over yet. A first one off into the future does not put that off,
++// nor does a latency that changes by a lot and back.
+ TEST(SinkClock, AnOutputThatDroppedAudioHasAFreshEstimate) {
+-    constexpr int64_t EVERY_US = 21'000;
+-    constexpr uint32_t FRAMES = RATE * EVERY_US / 1'000'000;
+-    constexpr int64_t SILENCE_US = 3'000;
+-    SinkClock clock;
+-    auto finish_us = static_cast<int64_t>(START_US);
+-    clock.report(finish_us, 0);
+-    while (clock.fresh()) {
+-        finish_us += EVERY_US;
+-        clock.add_written(FRAMES, RATE);
++    struct Off {
++        int64_t first_us;
++        int64_t next_five_us;
++    };
++    for (const Off off : {Off{0, 0}, Off{2'000'000, 0}, Off{0, -25'000}}) {
++        SCOPED_TRACE(testing::Message() << "the first off by " << off.first_us
++                                        << " us, the next five by " << off.next_five_us);
++        constexpr int64_t EVERY_US = 21'000;
++        constexpr uint32_t FRAMES = RATE * EVERY_US / 1'000'000;
++        SinkClock clock;
++        auto finish_us = static_cast<int64_t>(START_US);
+         clock.report(finish_us, 0);
++        const auto play = [&](int64_t off_us) {
++            finish_us += EVERY_US;
++            clock.add_written(FRAMES, RATE);
++            clock.report(finish_us + off_us, 0);
++        };
++        while (clock.fresh()) {
++            play(0);
++        }
++        clock.add_written(FRAMES, RATE);
++        clock.remove_written(FRAMES, RATE);
++        EXPECT_TRUE(clock.fresh());
++        EXPECT_NEAR(static_cast<double>(clock.playtime_us()), static_cast<double>(finish_us), 10.0);
++        const int64_t dropped_us = finish_us;
++        play(off.first_us);
++        for (int i = 0; i < 200 && clock.fresh(); ++i) {
++            play(i < 5 ? off.next_five_us : 0);
++        }
++        EXPECT_FALSE(clock.fresh());
++        EXPECT_NEAR(static_cast<double>(finish_us - dropped_us), 283'000.0, 21'000.0);
++    }
++}
++
++namespace {
++
++// An output whose reports come every 21 ms, off by up to `jitter_us` either way.
++struct DroppingOutput {
++    static constexpr int64_t EVERY_US = 21'000;
++    static constexpr uint32_t FRAMES = RATE * EVERY_US / 1'000'000;
++
++    // Plays `frames` more; `queued_us` of audio written stays unplayed.
++    bool play(SinkClock& clock, uint32_t frames = FRAMES, int64_t queued_us = 0) {
++        clock.add_written(frames, RATE);
++        this->finish_us += EVERY_US;
++        return clock.report(this->finish_us + this->off_us(), queued_us);
++    }
++    int64_t off_us() {
++        return static_cast<int64_t>(this->random() % (2 * this->jitter_us + 1)) - this->jitter_us;
++    }
++    double error_us(const SinkClock& clock) const {
++        return static_cast<double>(clock.playtime_us() - this->finish_us);
++    }
++
++    int64_t jitter_us{0};
++    int64_t finish_us{static_cast<int64_t>(START_US)};
++    std::mt19937 random{1};
++};
++
++}  // namespace
++
++// An output that plays on without a gap after it dropped audio moves nothing by it, however much its
++// reports jitter: the estimate is that of an output that dropped nothing. Started over from a single
++// report, it would be off by the jitter of that.
++TEST(SinkClock, ADropThatDelaysNothingLeavesTheEstimateAlone) {
++    for (const int64_t jitter_us : {0, 6, 500, 3'000}) {
++        SCOPED_TRACE(testing::Message() << "jitter " << jitter_us << " us");
++        DroppingOutput output{.jitter_us = jitter_us};
++        DroppingOutput same{.jitter_us = jitter_us};
++        SinkClock clock;
++        SinkClock control;
++        for (int i = 0; i < 3'000; ++i) {
++            if (i >= 100 && i % 25 == 0) {
++                clock.add_written(DroppingOutput::FRAMES, RATE);
++                clock.remove_written(DroppingOutput::FRAMES, RATE);
++            }
++            const bool started_over = output.play(clock);
++            ASSERT_EQ(started_over, same.play(control)) << "report " << i;
++            ASSERT_NEAR(static_cast<double>(clock.playtime_us()),
++                        static_cast<double>(control.playtime_us()), 1.0)
++                << "report " << i;
++        }
++        EXPECT_NEAR(clock.drift_ppm(), control.drift_ppm(), 1e-3);
++    }
++}
++
++// What an output plays later after a drop is known from the first report that shows it by more than
++// jitter explains by far, or from the second one that shows it, if the two are close.
++TEST(SinkClock, ADropThatDelaysTheAudioStartsTheEstimateOver) {
++    struct Row {
++        const char* name;
++        int before;               // Reports before the drop
++        int64_t jitter_us;
++        int64_t later_us;         // How much later the output plays after it
++        int64_t silent_us;        // From a last report of the audio before it to the next, if any
++        int reports;              // After it, until the estimate starts over
++        uint32_t queued_frames{0};  // Written by that last report; their duration is rounded down
++    };
++    const Row rows[] = {
++        {"a steady output, by far", 200, 0, 3'000, 0, 1},
++        {"a steady output, by little", 200, 0, 150, 0, 2},
++        {"a steady output that has played for a second", 48, 6, 700, 0, 2},
++        {"an output that has only just started", 5, 0, 700, 0, 1},
++        {"a jittering output that has only just started", 5, 500, 1'000, 0, 1},
++        {"a jittering output, by far", 200, 500, 3'000, 0, 1},
++        {"a jittering output, by little", 200, 500, 1'600, 0, 2},
++        {"a report of the audio before it, then none for long", 200, 0, 700, 400'000, 2},
++        {"the same with silence behind that audio", 200, 0, 700, 400'000, 2, 256},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        DroppingOutput output{.jitter_us = row.jitter_us};
++        SinkClock clock;
++        for (int i = 0; i < row.before; ++i) {
++            output.play(clock);
++        }
++        clock.add_written(2 * DroppingOutput::FRAMES, RATE);
++        clock.remove_written(DroppingOutput::FRAMES, RATE);
++        output.finish_us += DroppingOutput::EVERY_US;
++        if (row.silent_us > 0) {
++            clock.add_written(row.queued_frames, RATE);
++            EXPECT_FALSE(clock.report(output.finish_us, row.queued_frames * 1'000'000LL / RATE));
++            clock.add_written(RATE * row.silent_us / 1'000'000 - row.queued_frames, RATE);
++            output.finish_us += row.silent_us;
++        }
++        output.finish_us += row.later_us;
++        for (int i = 1; i <= row.reports; ++i) {
++            EXPECT_TRUE(clock.fresh());
++            EXPECT_EQ(output.play(clock), i == row.reports) << "report " << i;
++        }
++        EXPECT_NEAR(output.error_us(clock), 0.0, static_cast<double>(row.jitter_us) + 2.0);
++        EXPECT_NEAR(clock.drift_ppm(), 0.0, 10.0);
++    }
++}
++
++// One such report on its own is averaged in, as it is without a drop.
++TEST(SinkClock, ALoneReportThatIsOffAfterADropIsAveragedIn) {
++    DroppingOutput output;
++    SinkClock clock;
++    SinkClock control;
++    const auto play = [&](int64_t off_us) {
++        output.finish_us += DroppingOutput::EVERY_US + off_us;
++        for (SinkClock* each : {&clock, &control}) {
++            each->add_written(DroppingOutput::FRAMES, RATE);
++            EXPECT_FALSE(each->report(output.finish_us, 0));
++        }
++        output.finish_us -= off_us;
++        EXPECT_EQ(clock.playtime_us(), control.playtime_us());
++        EXPECT_EQ(clock.drift_ppm(), control.drift_ppm());
++    };
++    clock.report(output.finish_us, 0);
++    control.report(output.finish_us, 0);
++    for (int i = 0; i < 200; ++i) {
++        play(0);
++    }
++    // The last one ends the time the first drop is checked for, and the next drop is another matter.
++    const std::vector<int64_t> after_first = {150, 90, 0, -150, 150, 0, 300, 0, -700, 0, 0, 150};
++    for (const std::vector<int64_t>& after_drop : {after_first, {150, 0}}) {
++        clock.add_written(DroppingOutput::FRAMES, RATE);
++        clock.remove_written(DroppingOutput::FRAMES, RATE);
++        for (const int64_t off_us : after_drop) {
++            play(off_us);
++        }
++        EXPECT_NEAR(output.error_us(clock), 0.0, 30.0);
++    }
++}
++
++// A latency that changes by a lot soon after a drop makes the estimate as new as it does at any
++// other time: reports that are off after it, but not to stay, are not averaged in.
++TEST(SinkClock, ALatencyThatChangesALotAfterADropMakesTheEstimateFresh) {
++    constexpr int CHANGE = 5;  // This many reports after the drop
++    for (int wrong = CHANGE + 1; wrong < CHANGE + 9; ++wrong) {
++        SCOPED_TRACE(testing::Message() << "wrong from report " << wrong << " on");
++        DroppingOutput output;
++        SinkClock clock;
++        for (int i = 0; i < 200; ++i) {
++            output.play(clock);
++        }
++        clock.add_written(DroppingOutput::FRAMES, RATE);
++        clock.remove_written(DroppingOutput::FRAMES, RATE);
++        for (int i = 0; i < wrong + 16; ++i) {
++            const int64_t off_us = i == wrong || i == wrong + 1 ? -4'000 : 0;
++            output.finish_us += off_us + (i == CHANGE ? 32'000 : 0);
++            output.play(clock);
++            output.finish_us -= off_us;
++        }
++        EXPECT_NEAR(output.error_us(clock), 0.0, 10.0);
+     }
+-    clock.add_written(FRAMES, RATE);
+-    clock.remove_written(FRAMES, RATE);
+-    EXPECT_TRUE(clock.fresh());
+-    EXPECT_NEAR(static_cast<double>(clock.playtime_us()), static_cast<double>(finish_us), 10.0);
+-    EXPECT_TRUE(clock.report(finish_us + SILENCE_US, 0));
+-    EXPECT_TRUE(clock.fresh());
+-    EXPECT_NEAR(static_cast<double>(clock.playtime_us()),
+-                static_cast<double>(finish_us + SILENCE_US), 10.0);
+ }
+ 
+ // The drift is the output's own, so a restart keeps it (the next stream, or a queue that ran dry);
