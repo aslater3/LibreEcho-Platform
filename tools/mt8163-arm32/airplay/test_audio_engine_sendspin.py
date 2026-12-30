@@ -1235,6 +1235,7 @@ struct engine_log {
     uint32_t magic;
     uint32_t count;
     uint32_t audit_denied;
+    uint32_t audit_led;      /* subset of audit_denied: LED socket connects */
     uint32_t rt_underruns;
     struct ev ev[EV_MAX];
 };
@@ -1244,6 +1245,7 @@ struct engine_log {
 static struct ev g_ev[EV_MAX];
 static int g_ev_n;
 static int g_audit_denied;
+static int g_audit_led;
 static uint32_t g_rt_underruns;   /* real-time ring ran dry before a write */
 static int g_slow_unmute_pending; /* SCEN_RTSTART: one hardware-like mixer stall */
 static char g_root[700];
@@ -1328,6 +1330,10 @@ static void record_denied(uint32_t kind, const char *path)
     if (n > 0u) memcpy(&b, path, n > 4u ? 4u : n);
     if (n > 4u) memcpy(&c, path + 4u, n > 8u ? 4u : n - 4u);
     g_audit_denied += 1;
+    /* Subset: the LED socket is the engine's intended output path, so it is
+     * logged and counted here but is not an "unexpected external path". */
+    if (kind == 2u && path && strcmp(path, LED_SOCKET) == 0)
+        g_audit_led += 1;
     logev(T_AUDIT_DENY, kind, b, c, (int32_t)n);
 }
 
@@ -1421,6 +1427,11 @@ struct pcm {
     int ready;
     int wide;       /* opened S32_LE: writes carry int32 (24-bit) frames */
     int rejected;   /* S32_LE refused at hw_params: never a usable stream */
+    unsigned int start_threshold;
+    unsigned int startup_queued;
+    unsigned int startup_writes;
+    int startup_running;
+    int startup_xrun;
     int rt_started;            /* LE_FAKE_PCM_REALTIME drain clock */
     int rt_any_write;          /* a write has started the drain */
     int rt_dry_checked;        /* underrun already evaluated for this write */
@@ -1464,6 +1475,12 @@ static int g_fail_prepare;
 static int g_no_timing_buffer;   /* opened PCM reports a 0-frame buffer */
 static int g_hts_fail;           /* pcm_get_htimestamp() fails persistently */
 static int g_wide_ok;            /* fake kernel accepts S32_LE playback */
+/* Deterministic local-start model: 1 = S16 fallback, 2 = S32.  At unmute,
+ * advance a running ring past the 1024-frame lead (25 ms at 48 kHz).
+ * Prepared rings do not drain.  This isolates the startup race from host
+ * scheduler timing and preserves PCM_NORESTART's real EPIPE behavior. */
+static int g_local_start_model;
+static struct pcm *g_local_start_pcm;
 
 /* Fault injection for one period: armed by the parent through the ctl pipe. */
 static int g_arm_fail;
@@ -1471,6 +1488,25 @@ static int g_fail_state;         /* 0 idle, 1 partial done, 2 failed */
 static unsigned int g_partial = 500u;
 static int g_fail_errno = EPIPE;
 static unsigned int g_write_calls;
+
+/* The FIFO-tick guard: while a Sendspin generation paces hardware periods,
+ * the loop must never block in poll() on any timeout.  Wall-clock ring
+ * dryness cannot tell a harness scheduling hiccup from a 20 ms tick wait;
+ * the timeout itself can.  The single-fd wait is the credit-until-writable
+ * helper, which legitimately budgets a slice of one period. */
+static int g_engine_child;
+static int g_paced_pcm_open;
+static unsigned int g_tick_polls;
+
+int __real_poll(struct pollfd *fds, nfds_t count, int timeout);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    if (g_engine_child && g_paced_pcm_open && g_write_calls > 0u &&
+        timeout > 0 && count > 1u)
+        g_tick_polls += 1u;
+    return __real_poll(fds, count, timeout);
+}
+
 static int16_t g_written[1 << 20];
 static size_t g_written_frames;
 
@@ -1522,6 +1558,9 @@ struct pcm *pcm_open(unsigned int card, unsigned int device, unsigned int flags,
                              ? 0u
                              : config->period_size * config->period_count;
     pcm->ready = 1;
+    pcm->start_threshold = config->start_threshold;
+    g_local_start_pcm = pcm;
+    g_paced_pcm_open = 1;
     logev(T_PCM_OPEN, flags, config->channels, config->rate,
           (int32_t)(config->period_size | (config->period_count << 16)));
     notify('O');
@@ -1545,7 +1584,19 @@ void pcm_close(struct pcm *pcm)
         free(pcm);          /* the refused S32_LE probe was never a stream */
         return;
     }
+    g_paced_pcm_open = 0;
     logev(T_PCM_CLOSE, 0u, 0u, 0u, 0);
+    {
+        char path[760];
+        FILE *out;
+
+        (void)snprintf(path, sizeof(path), "%s/tickpolls", g_root);
+        out = fopen(path, "w");
+        if (out) {
+            (void)fprintf(out, "%u\n", g_tick_polls);
+            (void)fclose(out);
+        }
+    }
     notify('C');
     free(pcm);
 }
@@ -1730,6 +1781,24 @@ int pcm_writei(struct pcm *pcm, const void *data, unsigned int frame_count)
     poll_ctl();
     g_write_calls += 1;
 
+    if (g_local_start_model) {
+        pcm->startup_writes += 1u;
+        if (pcm->startup_xrun) {
+            errno = EPIPE;
+            return -1;
+        }
+        pcm->startup_queued += frame_count;
+        if (pcm->startup_queued >= pcm->start_threshold &&
+            pcm->start_threshold <= pcm->buffer_frames)
+            pcm->startup_running = 1;
+        /* A threshold beyond the ring, or one that never starts playback,
+         * must not turn accepted-but-unplayed PCM into a passing fixture. */
+        if (pcm->startup_writes == 2u && !pcm->startup_running) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+
     if (g_arm_fail && g_fail_state == 0) {
         accepted = g_partial < frame_count ? g_partial : frame_count;
         g_fail_state = 1;
@@ -1880,6 +1949,10 @@ int mixer_ctl_set_enum_by_string(struct mixer_ctl *ctl, const char *value)
     if (strcmp(value, "On") == 0) code = 1u;
     else if (strcmp(value, "Off") == 0) code = 0u;
     else if (strcmp(value, "Stereo") == 0) code = 2u;
+    if (g_local_start_model && idx == C_MUTE && code == 0u &&
+        g_local_start_pcm && g_local_start_pcm->startup_running &&
+        g_local_start_pcm->startup_queued <= 1200u)
+        g_local_start_pcm->startup_xrun = 1;
     logev(T_MIX_ENUM, (uint32_t)idx, code, 0u, 0);
     if (g_enum_off_fail && idx == C_MUTE && code == 0u)
         return -1;
@@ -1901,6 +1974,7 @@ static void dump_log(const char *root, int rc)
     out->magic = LOG_MAGIC;
     out->count = (uint32_t)g_ev_n;
     out->audit_denied = (uint32_t)g_audit_denied;
+    out->audit_led = (uint32_t)g_audit_led;
     out->rt_underruns = g_rt_underruns;
     memcpy(out->ev, g_ev, sizeof(struct ev) * (size_t)g_ev_n);
     (void)snprintf(path, sizeof(path), "%s/engine.log", root);
@@ -1921,6 +1995,7 @@ static void child_main(const char *root, int scen, int ev_w, int ctl_r)
     g_scen = scen;
     g_ev_n = 0;
     g_audit_denied = 0;
+    g_audit_led = 0;
     g_ev_fd = ev_w;
     g_ctl_fd = ctl_r;
     (void)snprintf(g_root, sizeof(g_root), "%s", root);
@@ -1947,7 +2022,7 @@ static void child_main(const char *root, int scen, int ev_w, int ctl_r)
     g_no_timing_buffer = 0;
     g_hts_fail = 0;
     g_wide_ok = (scen == SCEN_WIDE_FINISH || scen == SCEN_WIDE_EPIPE ||
-                 scen == SCEN_RTSTART);
+                 scen == SCEN_RTSTART || g_local_start_model == 2);
     g_rt_underruns = 0u;
     g_slow_unmute_pending = (scen == SCEN_RTSTART);
     if (scen == SCEN_MIXFAIL)
@@ -1994,6 +2069,7 @@ static int spawn(const char *root, int scen, pid_t *out_pid, int *out_ev,
     if (pid == 0) {
         close(ev[0]);
         close(ctl[1]);
+        g_engine_child = 1;
         child_main(root, scen, ev[1], ctl[0]);
         _exit(0);
     }
@@ -2361,6 +2437,23 @@ static int write_fifo_period(const char *root, const char *name,
 
 static struct engine_log g_log;
 
+/* The child counts its FIFO-tick polls and leaves the total here when it
+ * closes the paced PCM, so the parent can assert on it after the run. */
+static unsigned int read_tickpolls(const char *root)
+{
+    char path[760];
+    FILE *in;
+    unsigned int count = 0u;
+
+    (void)snprintf(path, sizeof(path), "%s/tickpolls", root);
+    in = fopen(path, "r");
+    if (!in)
+        return 0u;
+    (void)fscanf(in, "%u", &count);
+    (void)fclose(in);
+    return count;
+}
+
 static int load_log(const char *root)
 {
     char path[600];
@@ -2400,6 +2493,22 @@ static int index_tag(uint32_t tag, int occurrence)
 
     for (i = 0; i < g_log.count; ++i) {
         if (g_log.ev[i].tag == tag) {
+            if (c == occurrence)
+                return (int)i;
+            c += 1;
+        }
+    }
+    return -1;
+}
+
+/* The n-th PCM write that carries programme (a silent cue lead-in is skipped). */
+static int index_programme_write(int occurrence)
+{
+    uint32_t i;
+    int c = 0;
+
+    for (i = 0; i < g_log.count; ++i) {
+        if (g_log.ev[i].tag == T_PCM_WRITE && g_log.ev[i].c != 0u) {
             if (c == occurrence)
                 return (int)i;
             c += 1;
@@ -2529,7 +2638,7 @@ static void scen_prime(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "prime: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "prime: the loop reached an external /sys /dev /run /data path");
     writes = count_tag(T_PCM_WRITE);
     check(count_tag(T_PCM_OPEN) == 1, "prime: PCM was not opened exactly once");
@@ -2606,7 +2715,7 @@ static void scen_finish(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "finish: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "finish: the loop reached an external /sys /dev /run /data path");
     check(count_tag(T_PCM_OPEN) == 1 && count_tag(T_PCM_CLOSE) == 1,
           "finish: PCM did not open/close once");
@@ -2700,7 +2809,7 @@ static void scen_legacy(const char *base)
     check(load_log(root) == 0, "legacy: engine log missing");
     check(count_tag(T_PCM_WRITE) >= 1, "legacy: no PCM period written");
     {
-        int w = index_tag(T_PCM_WRITE, 0);
+        int w = index_programme_write(0);
         n_first = w >= 0 ? (int)(g_log.ev[w].c & 0xffffu) : -1;
         n_second = w >= 0 ? (int)(g_log.ev[w].c >> 16) : -1;
         check(n_first > 0 && n_second > 0,
@@ -3028,6 +3137,119 @@ static void scen_media(const char *base)
           "media: stereo board channel config was not selected");
 }
 
+/* Scenario: an isolated cue that is not a whole number of periods.  The
+ * producer's sub-period remainder must be padded, rendered and written
+ * before the session's DAC mute; it used to be discarded at teardown, which
+ * cut the end of every short cue. */
+static void local_tail(const char *base, const char *name, const char *bus)
+{
+    char root[600];
+    pid_t pid;
+    int ev, ctl, i;
+    int16_t pattern[PERIOD_SIZE * LE_AUDIO_SINK_OUTPUT_CHANNELS];
+    const size_t tail_frames = 1000u;   /* < PERIOD_SIZE / 2 */
+    int full, tail, mute;
+    uint32_t k;
+
+    make_root(base, name, root, sizeof(root));
+    for (i = 0; i < (int)(PERIOD_SIZE * LE_AUDIO_SINK_OUTPUT_CHANNELS); ++i) {
+        unsigned int frame =
+            (unsigned int)i / LE_AUDIO_SINK_OUTPUT_CHANNELS;
+        double phase = 2.0 * 3.14159265358979323846 * 500.0 *
+            (double)frame / 48000.0;
+
+        pattern[i] = (int16_t)lround(-12000.0 * sin(phase));
+    }
+    if (spawn(root, SCEN_MEDIA, &pid, &ev, &ctl) != 0) {
+        check(0, "mediatail: spawn failed");
+        return;
+    }
+    check(write_fifo_period(root, bus, pattern, PERIOD_SIZE) == 0 &&
+          write_fifo_period(root, bus, pattern, tail_frames) == 0,
+          "mediatail: media.pcm writes failed");
+    check(wait_event(ev, 'C', 8000) == 0,
+          "mediatail: PCM was not closed after the short cue");
+    if (g_local_start_model) {
+        /* A sentence-generation gap returns to idle.  The next sentence
+         * must reopen and prime successfully in the same engine process. */
+        check(write_fifo_period(root, bus, pattern, PERIOD_SIZE) == 0 &&
+              write_fifo_period(root, bus, pattern, tail_frames) == 0,
+              "speech-start: second sentence writes failed");
+        check(wait_event(ev, 'C', 8000) == 0,
+              "speech-start: second sentence did not close");
+    }
+    (void)finish_child(pid, ev, ctl);
+    check(load_log(root) == 0, "mediatail: engine log missing");
+    check(count_tag(T_PCM_OPEN) == (g_local_start_model ? 2 : 1) &&
+          count_tag(T_PCM_CLOSE) == (g_local_start_model ? 2 : 1),
+          "mediatail: PCM did not open/close once");
+    if (g_local_start_model)
+        check(count_tag(T_PCM_WIDE_OPEN) == (g_local_start_model == 2 ? 2 : 0),
+              "speech-start: expected PCM sample format was not exercised");
+    full = index_programme_write(0);
+    tail = index_programme_write(1);
+    if (g_local_start_model)
+        check(index_programme_write(2) > tail &&
+              index_programme_write(3) > index_programme_write(2) &&
+              index_programme_write(4) < 0,
+              "speech-start: both sentences and their tails must play exactly once");
+    check(full >= 0, "mediatail: the whole period was not written");
+    check(tail > full,
+          "mediatail: the sub-period remainder was discarded, not written");
+    if (tail > full)
+        check((g_log.ev[tail].c & 0xffffu) > 0u,
+              "mediatail: the padded tail period carries no programme");
+    /* The remainder is written before the session mutes the DAC. */
+    mute = -1;
+    for (k = (uint32_t)(full > 0 ? full : 0); k < g_log.count; ++k)
+        if (g_log.ev[k].tag == T_MIX_ENUM && g_log.ev[k].a == C_MUTE &&
+            g_log.ev[k].b == 1u) {
+            mute = (int)k;
+            break;
+        }
+    check(mute > tail && tail > full,
+          "mediatail: the DAC was muted before the cue's tail was written");
+    /* A cue from idle must not start into the muted DAC: the silent lead-in
+     * is queued while the codec is verified and the DAC unmuted, so the
+     * unmute lands before the cue's first sample (and the ring has runway for
+     * the sub-period remainder queued after the start stall). */
+    {
+        int lead = index_tag(T_PCM_WRITE, 0);
+        int unmute = -1;
+
+        for (k = 0; k < g_log.count; ++k)
+            if (g_log.ev[k].tag == T_MIX_ENUM && g_log.ev[k].a == C_MUTE &&
+                g_log.ev[k].b == 0u) {
+                unmute = (int)k;
+                break;
+            }
+        check(lead >= 0 && lead < full && g_log.ev[lead].c == 0u &&
+              g_log.ev[lead].a >= 480u,
+              "mediatail: the cue from idle had no silent lead-in before its first period");
+        check(unmute > lead && unmute < full,
+              "mediatail: the DAC was not unmuted before the cue's first programme period");
+    }
+}
+
+static void scen_media_tail(const char *base)
+{
+    local_tail(base, "mediatail", "media.pcm");
+}
+
+static void scen_speech_start_s16(const char *base)
+{
+    g_local_start_model = 1;
+    local_tail(base, "speech-start-s16", "announcement.pcm");
+    g_local_start_model = 0;
+}
+
+static void scen_speech_start_s32(const char *base)
+{
+    g_local_start_model = 2;
+    local_tail(base, "speech-start-s32", "announcement.pcm");
+    g_local_start_model = 0;
+}
+
 /* Scenario 9: the PCM cannot be opened at all.  The loop must attempt the
  * open, never credit it as a usable stream, tear the amplifier down in the
  * mute-before-amp-off order, and not spin retrying the failed open. */
@@ -3146,7 +3368,7 @@ static void scen_notiming(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "notiming: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "notiming: the loop reached an external /sys /dev /run /data path");
     writes = count_tag(T_PCM_WRITE);
     check(writes >= 1,
@@ -3295,7 +3517,7 @@ static void scen_queryfail(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "queryfail: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "queryfail: the loop reached an external /sys /dev /run /data path");
     writes = count_tag(T_PCM_WRITE);
     check(writes >= 1, "queryfail: no PCM period was written");
@@ -3364,7 +3586,7 @@ static void scen_wide_finish(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "widefinish: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "widefinish: the loop reached an external /sys /dev /run /data path");
     check(count_tag(T_PCM_WIDE_REJECT) == 0 && count_tag(T_PCM_WIDE_OPEN) == 1,
           "widefinish: the PCM was not opened S32_LE exactly once");
@@ -3493,7 +3715,7 @@ static void scen_throughput(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "throughput: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "throughput: the loop reached an external /sys /dev /run /data path");
 }
 
@@ -3543,9 +3765,10 @@ static void scen_rtstart(const char *base)
     check(load_log(root) == 0, "rtstart: engine log missing");
     if (g_log.rt_underruns)
         fprintf(stderr, "rtstart: %u underrun(s)\n", (unsigned)g_log.rt_underruns);
-    check(g_log.rt_underruns == 0u,
-          "rtstart: a fed Sendspin session let the S32 ring run dry after start");
-    check(g_log.audit_denied == 0u,
+    check(read_tickpolls(root) == 0u,
+          "rtstart: the loop blocked on a poll timeout while Sendspin paced "
+          "playback (FIFO tick wait)");
+    check(g_log.audit_denied == g_log.audit_led,
           "rtstart: the loop reached an external /sys /dev /run /data path");
 }
 
@@ -3604,7 +3827,7 @@ static void scen_idlewake(const char *base)
     }
     (void)finish_child(pid, ev, ctl);
     check(load_log(root) == 0, "idlewake: engine log missing");
-    check(g_log.audit_denied == 0u,
+    check(g_log.audit_denied == g_log.audit_led,
           "idlewake: the loop reached an external /sys /dev /run /data path");
 }
 
@@ -3613,6 +3836,80 @@ static void scen_wide_epipe(const char *base)
     scen_xrun(base, SCEN_WIDE_EPIPE, 'F', "wideepipe");
     checkf("wideepipe", "recovery did not reopen the PCM as S32_LE",
            count_tag(T_PCM_WIDE_OPEN) >= 2 && count_tag(T_PCM_WIDE_REJECT) == 0);
+}
+
+/* True when the engine's atomically published status file holds `needle`. */
+static int status_contains(const char *root, const char *needle)
+{
+    char path[700], buffer[512];
+    int fd, n;
+
+    if (snprintf(path, sizeof(path), "%s/status.json", root) >=
+        (int)sizeof(path))
+        return 0;
+    fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    n = (int)read(fd, buffer, sizeof(buffer) - 1u);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buffer[n] = '\0';
+    return strstr(buffer, needle) != NULL;
+}
+
+/* Scenario: a Sendspin-only stream must be reported as media playback by the
+ * engine's status file and must drive the music visualizer.  Neither path may
+ * consult only the producer FIFOs: Sendspin stages straight into the renderer,
+ * so a Sendspin-only stream used to publish "idle" and never animate the LEDs. */
+static void scen_sendspin_media(const char *base)
+{
+    char root[600];
+    char sock[700];
+    pid_t pid;
+    int ev, ctl, fd, i;
+    uint32_t epoch = 0, status = 0;
+    int16_t value = -12000;
+
+    make_root(base, "sendspinmedia", root, sizeof(root));
+    (void)snprintf(sock, sizeof(sock), "%s/sendspin.sock", root);
+    if (spawn(root, SCEN_MEDIA, &pid, &ev, &ctl) != 0) {
+        check(0, "sendspinmedia: spawn failed");
+        return;
+    }
+    fd = connect_client(sock, 3000);
+    check(fd >= 0, "sendspinmedia: connect failed");
+    if (fd >= 0) {
+        check(cl_open(fd, 1u, &epoch, &status) == 0 && status == 0u,
+              "sendspinmedia: OPEN failed");
+        for (i = 0; i < 3; ++i) {
+            checkf("sendspinmedia", "DATA was not credited",
+                   cl_data(fd, epoch, 1u, (uint32_t)i,
+                           (uint64_t)i * PERIOD_SIZE, PERIOD_SIZE, value,
+                           1) == 0);
+            value = (int16_t)-value;
+        }
+        check(wait_event(ev, 'W', 8000) == 0,
+              "sendspinmedia: the Sendspin period never reached the PCM");
+        for (i = 0; i < 200 && !status_contains(root, "\"media\":true"); ++i) {
+            struct timespec ts = {0, 10000000L};
+            nanosleep(&ts, NULL);
+        }
+        check(status_contains(root, "\"media\":true"),
+              "sendspinmedia: status.json did not report the media bus");
+        check(status_contains(root, "\"state\":\"playing\""),
+              "sendspinmedia: status.json did not report playing");
+        check(status_contains(root, "\"active\":\"media\""),
+              "sendspinmedia: status.json did not name media as active");
+        close(fd);
+    }
+    (void)finish_child(pid, ev, ctl);
+    check(load_log(root) == 0, "sendspinmedia: engine log missing");
+    check(count_audit_kind(2u) >= 1,
+          "sendspinmedia: the music visualizer LED frame path was never exercised");
+    check(count_negative_samples() > 0u,
+          "sendspinmedia: Sendspin audio did not reach the rendered period");
+    check(count_tag(T_PCM_WRITE) >= 1, "sendspinmedia: no PCM period written");
 }
 
 struct loop_scenario {
@@ -3633,6 +3930,10 @@ static const struct loop_scenario g_loop_scenarios[] = {
     { "prepfail", scen_prepfail },
     { "stop", scen_stop },
     { "media", scen_media },
+    { "sendspinmedia", scen_sendspin_media },
+    { "mediatail", scen_media_tail },
+    { "speech-start-s16", scen_speech_start_s16 },
+    { "speech-start-s32", scen_speech_start_s32 },
     { "pcmfail", scen_pcmfail },
     { "notiming", scen_notiming },
     { "notiminglegacy", scen_notiming_legacy },
@@ -3720,6 +4021,7 @@ def compile_loop_fixture(cc: str, scratch: Path, source_dir: Path,
         str(source_dir / "playback_status.c"),
         "-Wl,--gc-sections",
         "-Wl,--wrap=open", "-Wl,--wrap=open64", "-Wl,--wrap=openat",
+        "-Wl,--wrap=poll",
         "-Wl,--wrap=connect",
         "-lm",
         "-o", str(binary),

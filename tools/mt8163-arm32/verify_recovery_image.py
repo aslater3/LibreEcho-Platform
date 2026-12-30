@@ -22,6 +22,9 @@ from libreecho_platform_targets import add_target_arguments, validate_target_arg
 
 
 ANDROID_MAGIC = b"ANDROID!"
+BOOT_IMAGE_ID_PATH = "etc/libreecho/boot-image-id"
+BOOT_IMAGE_ID_FOOTER_SIZE = 512
+BOOT_IMAGE_ID_FOOTER_PREFIX = b"LIBREECHO_BOOT_ID="
 RAMDISK_COMPRESSION = "xz-crc32-lzma2-8m"
 RAMDISK_XZ_MAX_DICT_SIZE = 8 << 20
 XZ_MAGIC = b"\xfd7zXZ\x00"
@@ -43,7 +46,7 @@ ZIMAGE_MAGIC = 0x016F2818
 ZIMAGE_SHA256 = "4e144959eb0ffaee91b37d05a0f871863a74f4abb1bad0474c2fec358d5176a6"
 SYSTEM_MAP_SHA256 = "527292112edd28e8facf2998eefe2224b08a05b193efc73634cd998e9113ba95"
 CONNECTIVITY_BUNDLE_ID = "mt8163-v181-stock-v1"
-CONNECTIVITY_IMPORTER_SHA256 = "a4c30c740899c889886cfc9aba9d1e8a81164d422d042e5ec85f88aef3ff6b5c"
+CONNECTIVITY_IMPORTER_SHA256 = "2bf985a61f1a3b1a8cd3e28a4738743894dd6b85b9305e2adb9a3e17d1f07305"
 CONNECTIVITY_STOCK_SYSTEM_SHA256 = "56540b3a9ac4437901a5510d9fb5e09b1a8d0cc229548f0b08bb5c22d78684fe"
 CONNECTIVITY_EVIDENCE_MANIFEST_SHA256 = "d1eedd04efe0dbc78853f2b0f9357c092b4ca66242648908c0369956538441eb"
 WPA_SUPPLICANT_VERSION = "2.10"
@@ -58,7 +61,7 @@ WIRELESS_TOOLS_VERSION = "30~pre9"
 WIRELESS_TOOLS_SOURCE_SHA256 = "abd9c5c98abf1fdd11892ac2f8a56737544fe101e1be27c6241a564948f34c63"
 WIRELESS_TOOLS_SOURCE_URL = "https://archive.ubuntu.com/ubuntu/pool/main/w/wireless-tools/wireless-tools_30~pre9.orig.tar.gz"
 
-INIT_SHA256 = "38e4321375bb1b09375b85d9689e1511988677084366a40d4304136ee7abe16e"
+INIT_SHA256 = "c794b1f895e6e247c12ee395d04147bc4c6ed851c7f24de44847208758d71080"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 OVERLAY_FILES = {
     "default.prop": 0o644,
@@ -166,6 +169,7 @@ UI_BINARY_NAMES = {
     "usr/local/sbin/libreecho-btd",
     "usr/local/sbin/libreecho-airplayd",
     "usr/local/sbin/libreecho-esphomed",
+    "usr/local/sbin/libreecho-lived",
     "usr/local/sbin/libreecho-sttd-wyoming",
     "usr/local/sbin/libreecho-ttsd-wyoming",
     "usr/local/sbin/libreecho-mdnsd",
@@ -189,6 +193,7 @@ UI_INIT_NAMES = {
     "etc/init.d/libreecho-sttd.init",
     "etc/init.d/libreecho-agentd.init",
     "etc/init.d/libreecho-esphomed.init",
+    "etc/init.d/libreecho-lived.init",
 }
 UI_FIXED_NAMES = UI_BINARY_NAMES | UI_INIT_NAMES | {
     "etc/libreecho/web-config.json",
@@ -263,6 +268,27 @@ CONNECTIVITY_RUNTIME_SYMLINKS = {
 
 def fail(message: str) -> None:
     raise SystemExit("ERROR: " + message)
+
+
+def parse_boot_image_id_footer(footer: bytes) -> str:
+    """Return the boot image id from the image's last sector, or fail."""
+    if len(footer) != BOOT_IMAGE_ID_FOOTER_SIZE:
+        fail("boot image id footer has the wrong size")
+    if not footer.startswith(BOOT_IMAGE_ID_FOOTER_PREFIX):
+        fail("boot image id footer prefix missing")
+    start = len(BOOT_IMAGE_ID_FOOTER_PREFIX)
+    boot_image_id_bytes = footer[start:start + 64]
+    if footer[start + 64:start + 65] != b"\n":
+        fail("boot image id footer is not newline-terminated")
+    if any(footer[start + 65:]):
+        fail("boot image id footer padding is nonzero")
+    try:
+        boot_image_id = boot_image_id_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        fail("boot image id footer is not ASCII")
+    if len(boot_image_id) != 64 or any(c not in "0123456789abcdef" for c in boot_image_id):
+        fail("boot image id footer is not 64 lowercase hex digits")
+    return boot_image_id
 
 
 def validate_mkimg_header(kernel: bytes) -> None:
@@ -1294,6 +1320,63 @@ def validate_target_identity(entries: dict[str, Entry], manifest: dict[str, obje
         fail("image audio profile manifest mismatch")
 
 
+def validate_voice_front_end(entries: dict[str, Entry], manifest: dict[str, object],
+                             target: str, channel: str) -> None:
+    marker = "etc/libreecho/voice-front-end"
+    if "voice_front_end" not in manifest and marker not in entries:
+        return
+    if (manifest.get("voice_front_end"), target, channel) != ("radar-v1", "radar_puffin", "dev"):
+        fail("unexpected voice front-end profile, target or channel")
+    require_member(entries, marker, sha256(b"radar-v1\n"), 0o644)
+    controls = {
+        "micd": ("LE_MIC_EXPERIMENTAL_BEAM_GROUP",),
+        "waked": ("LE_WAKED_EXPERIMENTAL_REF_EDGE", "LE_WAKED_EXPERIMENTAL_RESIDUAL"),
+        "agentd": ("LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP",),
+        "sttd": ("LE_STT_EXPERIMENTAL_DIGITAL_START",),
+    }
+    for svc, keys in controls.items():
+        script = entries.get(f"etc/init.d/libreecho-{svc}.init")
+        if not script or marker.encode() not in script.data or any(
+                f"export {key}=".encode() not in script.data for key in keys):
+            fail(f"missing front-end controls for {svc}")
+
+
+def validate_stt_payload_files(files) -> None:
+    """Release policy: corrected D0 only; never infer policy from a manifest."""
+    expected_stt_files = {
+        "usr/local/sbin/libreecho-sttd": None,
+        "usr/local/share/libreecho/stt/encoder-epoch-99-avg-1.int8.onnx":
+            "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
+        "usr/local/share/libreecho/stt/decoder-epoch-99-avg-1.int8.onnx":
+            "c03d093958235e695c65ca330f45567cd927ba224df11857f93e996be9cea291",
+        "usr/local/share/libreecho/stt/joiner-epoch-99-avg-1.int8.onnx":
+            "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
+        "usr/local/share/libreecho/stt/tokens.txt":
+            "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+        "usr/local/share/licenses/libreecho-stt-model/MODEL-LICENSE.md":
+            "505f6b0e8a39f066a0794c4fb0b5689533d3bcd9d1dc5e5f47ccffeef1af9877",
+        "usr/local/share/licenses/libreecho-stt-runtime/RUNTIME-NOTICES.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/ONNX-Runtime-MIT.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/sherpa-onnx-Apache-2.0.txt": None,
+        "usr/local/share/licenses/libreecho-stt-runtime/SpeexDSP-COPYING.txt": None,
+    }
+    if not isinstance(files, dict) or not files:
+        fail("external STT payload file manifest is missing")
+    for required, expected_hash in expected_stt_files.items():
+        record = files.get(required)
+        if not isinstance(record, dict):
+            fail(f"external STT payload member missing: {required}")
+        if expected_hash is not None and record.get("sha256") != expected_hash:
+            fail(f"external STT payload member hash changed: {required}")
+    for relative, record in files.items():
+        if (not isinstance(relative, str) or not relative or
+                relative.startswith("/") or "//" in relative or
+                "/../" in f"/{relative}/" or not isinstance(record, dict) or
+                not re.fullmatch(r"[0-9a-f]{64}",
+                                 str(record.get("sha256", "")))):
+            fail(f"external STT payload has unsafe file record: {relative!r}")
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        schema_version: int,
                        expected_image_profile: str,
@@ -1335,7 +1418,8 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        expected_mdns_runtime_manifest_sha256: str | None = None,
                        expected_target: str | None = None,
                        target_descriptor_sha256: str | None = None,
-                       expected_boot_https_payload_sha256: str | None = None) -> bool:
+                       expected_boot_https_payload_sha256: str | None = None,
+                       expected_boot_image_id: str | None = None) -> bool:
     cpio = decompress_ramdisk(ramdisk)
     entries = parse_newc(cpio)
     validate_archive_tree(entries)
@@ -1347,6 +1431,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
     if expected_target is not None:
         validate_target_identity(entries, manifest, expected_target, target_descriptor_sha256)
     target = expected_target or "radar_puffin"
+    validate_voice_front_end(entries, manifest, target, expected_update_channel)
     if manifest.get("image_profile") != expected_image_profile:
         fail("image profile manifest mismatch")
     if manifest.get("service_profile") != expected_service_profile:
@@ -1375,6 +1460,11 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
         entries, "etc/libreecho/first-install-confirm",
         sha256(f"schema=1\nmode=first-install\nboard={target}\n".encode()), 0o644,
     )
+    if expected_boot_image_id is not None:
+        require_member(
+            entries, BOOT_IMAGE_ID_PATH,
+            sha256((expected_boot_image_id + "\n").encode("ascii")), 0o644,
+        )
     ota = manifest.get("ota")
     if not isinstance(ota, dict) or ota.get("format") != "libreecho-ota-v1":
         fail("OTA manifest record is missing or malformed")
@@ -1606,38 +1696,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                 payload.get("size") != expected_stt_payload_size):
             fail("external STT payload manifest is incomplete or mismatched")
         files = payload.get("files")
-        expected_stt_files = {
-            "usr/local/sbin/libreecho-sttd": None,
-            "usr/local/share/libreecho/stt/encoder-epoch-99-avg-1.int8.onnx":
-                "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
-            "usr/local/share/libreecho/stt/decoder-epoch-99-avg-1.int8.onnx":
-                "21e2a2acd961b3ac72f55be2f10f1a285e1b0b0ba010d7c0b6eab141411b163c",
-            "usr/local/share/libreecho/stt/joiner-epoch-99-avg-1.int8.onnx":
-                "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
-            "usr/local/share/libreecho/stt/tokens.txt":
-                "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
-            "usr/local/share/licenses/libreecho-stt-model/MODEL-LICENSE.md":
-                "505f6b0e8a39f066a0794c4fb0b5689533d3bcd9d1dc5e5f47ccffeef1af9877",
-            "usr/local/share/licenses/libreecho-stt-runtime/RUNTIME-NOTICES.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/ONNX-Runtime-MIT.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/sherpa-onnx-Apache-2.0.txt": None,
-            "usr/local/share/licenses/libreecho-stt-runtime/SpeexDSP-COPYING.txt": None,
-        }
-        if not isinstance(files, dict) or not files:
-            fail("external STT payload file manifest is missing")
-        for required, expected_hash in expected_stt_files.items():
-            record = files.get(required)
-            if not isinstance(record, dict):
-                fail(f"external STT payload member missing: {required}")
-            if expected_hash is not None and record.get("sha256") != expected_hash:
-                fail(f"external STT payload member hash changed: {required}")
-        for relative, record in files.items():
-            if (not isinstance(relative, str) or not relative or
-                    relative.startswith("/") or "//" in relative or
-                    "/../" in f"/{relative}/" or not isinstance(record, dict) or
-                    not re.fullmatch(r"[0-9a-f]{64}",
-                                     str(record.get("sha256", "")))):
-                fail(f"external STT payload has unsafe file record: {relative!r}")
+        validate_stt_payload_files(files)
         if "usr/local/sbin/libreecho-sttd" in entries:
             fail("external STT daemon leaked into the boot ramdisk")
     elif stt.get("enabled"):
@@ -2654,9 +2713,12 @@ def main() -> None:
         fail("ramdisk is not byte-identical inside boot image")
     kernel_padding = boot[PAGE + kernel_size:ramdisk_offset]
     ramdisk_end_file = ramdisk_offset + ramdisk_size
-    trailing = boot[align(ramdisk_end_file):]
+    trailing = boot[align(ramdisk_end_file):IMAGE_SIZE - BOOT_IMAGE_ID_FOOTER_SIZE]
     if any(kernel_padding) or any(boot[ramdisk_end_file:align(ramdisk_end_file)]) or any(trailing):
         fail("section or trailing padding is nonzero")
+    footer_boot_image_id = parse_boot_image_id_footer(boot[IMAGE_SIZE - BOOT_IMAGE_ID_FOOTER_SIZE:])
+    if manifest["output"].get("boot_image_id") != footer_boot_image_id:
+        fail("manifest boot image id differs from the image footer")
     if boot[576:608] != android_id(kernel, ramdisk, b"", b""):
         fail("Android v0 ID mismatch")
 
@@ -2697,6 +2759,7 @@ def main() -> None:
         expected_target=args.target,
         target_descriptor_sha256=args.target_descriptor_sha256,
         expected_boot_https_payload_sha256=args.expected_boot_https_payload_sha256,
+        expected_boot_image_id=footer_boot_image_id,
     )
     expected_connectivity = args.expected_connectivity_bundle != "none"
     if connectivity_enabled != expected_connectivity:

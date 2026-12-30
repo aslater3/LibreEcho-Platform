@@ -63,7 +63,7 @@ if readelf -l "$STTD" | grep -q 'Requesting program interpreter'; then
   exit 1
 fi
 
-root="$(mktemp -d /tmp/libreecho-stt-feature.XXXXXX)"
+root="$(mktemp -d "${TMPDIR:-/tmp}/libreecho-stt-feature.XXXXXX")"
 trap 'rm -rf "$root"' EXIT
 model_root="$root/usr/local/share/libreecho/stt"
 license_root="$root/usr/local/share/licenses/libreecho-stt-model"
@@ -73,7 +73,9 @@ install -d "$root/usr/local/sbin" "$model_root" "$license_root" \
 install -m 0755 "$STTD" "$root/usr/local/sbin/libreecho-sttd"
 install -m 0644 "$ENCODER" \
   "$model_root/encoder-epoch-99-avg-1.int8.onnx"
-install -m 0644 "$DECODER" \
+# The ABI still accepts the pinned *upstream* decoder. Only corrected D0 is
+# staged; no profile/environment variable can select the old graph.
+python3 "$SCRIPT_DIR/prepare_decoder.py" "$DECODER" \
   "$model_root/decoder-epoch-99-avg-1.int8.onnx"
 install -m 0644 "$JOINER" \
   "$model_root/joiner-epoch-99-avg-1.int8.onnx"

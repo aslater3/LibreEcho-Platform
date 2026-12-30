@@ -127,6 +127,9 @@ ensure_chr /dev/urandom 1 9
 ensure_chr /dev/console 5 1
 ensure_chr /dev/tty 5 0
 ensure_chr /dev/ptmx 5 2
+# log() and adbd diagnostics write kernel messages; without the node the
+# redirection fails and the UART record, the only record on this device, is lost.
+ensure_chr /dev/kmsg 1 11
 $BB chmod 0666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom
 $BB chmod 0600 /dev/console
 $BB chmod 0666 /dev/tty /dev/ptmx
@@ -418,6 +421,14 @@ persist_failure_log()
     name=failure-$epoch-$$.log
     target=$FAILURE_LOG_DIR/$name
     tmp=$FAILURE_LOG_DIR/.$name.tmp
+    # This device has no RTC: every boot starts at 1970, so records written by
+    # different boots share (or go backwards in) mtime and `ls -t` cannot
+    # order them.  Pruning after the write let that arbitrary order delete the
+    # record this boot had just written.  Make room before writing instead: the
+    # newest record is then never a deletion candidate.
+    $BB ls -1dt "$FAILURE_LOG_DIR"/failure-*.log 2>/dev/null |
+        $BB tail -n "+$FAILURE_LOG_KEEP" |
+        while read -r stale; do $BB rm -f "$stale" 2>/dev/null || true; done
     # Cap the free-form detail well below the record budget, so the identity
     # and readback that make the snapshot useful survive truncation.
     detail_limit=$((FAILURE_LOG_MAX_BYTES / 4))
@@ -457,9 +468,6 @@ persist_failure_log()
     $BB chmod 0600 "$tmp" 2>/dev/null || true
     $BB mv "$tmp" "$target" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
     $BB sync 2>/dev/null || true
-    $BB ls -1dt "$FAILURE_LOG_DIR"/failure-*.log 2>/dev/null |
-        $BB tail -n "+$((FAILURE_LOG_KEEP + 1))" |
-        while read -r stale; do $BB rm -f "$stale" 2>/dev/null || true; done
     printf '%s\n' "$name"
     return 0
 }
@@ -470,7 +478,7 @@ persist_failure_log()
 ota_confirm_error_token()
 {
     confirm_token=$($BB grep -xE \
-        'ERROR:(update_busy|update_directory_failed|no_pending_update|boot_control_target|boot_target_identity|pending_boot_hash|boot_control_running_readback|feature_runtime_not_ready|boot_control_confirm|boot_control_readback|boot_control_readback_ambiguous|feature_commit_pending|state_write_failed|state_commit_failed|userdata_identity_or_mount_failed|pending_feature_policy|pending_update_channel|packaged_update_channel|pending_channel_preserve|current_service_profile_unavailable|preserve_identity_source|preserve_feature_(payload(_size)?_mismatch|manifest_mismatch|daemon_(not_running|unavailable|mismatch)))' \
+        'ERROR:(update_busy|update_directory_failed|no_pending_update|boot_control_target|boot_target_identity|pending_boot_hash|boot_control_running_readback|feature_runtime_not_ready|feature_target_not_ready|boot_control_confirm|boot_control_readback|boot_control_readback_ambiguous|feature_commit_pending|state_write_failed|state_commit_failed|userdata_identity_or_mount_failed|pending_feature_policy|pending_update_channel|packaged_update_channel|pending_channel_preserve|current_service_profile_unavailable|preserve_identity_source|preserve_feature_(payload(_size)?_mismatch|manifest_mismatch|daemon_(not_running|unavailable|mismatch)))' \
         "$1" 2>/dev/null | $BB head -n 1)
     printf '%s\n' "${confirm_token:-ERROR:confirm-failed-no-detail}"
 }
@@ -731,12 +739,16 @@ set_boot_hostname()
     serial=$($BB dd if=/proc/idme/serial bs=1 count=32 2>/dev/null |
         $BB tr -cd 'A-Za-z0-9')
     if [ "${#serial}" -lt 4 ]; then
+        # A kernel default such as (none) must never reach mDNS, so an
+        # unreadable serial still yields a stable, publishable name.
         log hostname-idme-serial-unavailable
-        return 1
+        hostname=libreecho
+        hostname_source=fallback
+    else
+        serial_prefix=${serial%????}
+        serial_suffix=${serial#"$serial_prefix"}
+        hostname="LibreEcho-$serial_suffix"
     fi
-    serial_prefix=${serial%????}
-    serial_suffix=${serial#"$serial_prefix"}
-    hostname="LibreEcho-$serial_suffix"
     fi
     if printf '%s\n' "$hostname" > /proc/sys/kernel/hostname 2>/dev/null; then
         log "hostname-set:$hostname:$hostname_source"
@@ -844,7 +856,11 @@ if $BB grep -q ' /sys/kernel/config ' /proc/mounts 2>/dev/null; then
         $BB ln -s "$G/functions/ffs.adb" "$G/configs/c.1/ffs.adb"
     log configfs-adb-composition-created
 
-    if $BB mount -t functionfs -o uid=2000,gid=2000 adb /dev/usb-ffs/adb 2>/tmp/functionfs.log; then
+    # no_disconnect keeps the gadget bound when adbd closes FunctionFS between
+    # transports.  Without it f_fs clears the UDC on the last close, D+ drops
+    # without a host reset and the device never enumerates again until reboot.
+    # f_fs declares it fsparam_bool, which rejects a bare flag: it needs "=1".
+    if $BB mount -t functionfs -o uid=2000,gid=2000,no_disconnect=1 adb /dev/usb-ffs/adb 2>/tmp/functionfs.log; then
         log functionfs-mounted
         # Linux 6.1 is built with DAC as its security model and has no SELinux
         # filesystem.  Passing Android's root_seclabel makes this static adbd
@@ -894,6 +910,51 @@ if $BB grep -q ' /sys/kernel/config ' /proc/mounts 2>/dev/null; then
                         log "usb-role-pin-failed:${role_sx#/sys/class/usb_role/}"
                     fi
                 done
+                # no_disconnect should keep the gadget bound, but a host reset
+                # or a failed transport switch still clears the UDC, and this
+                # script binds it only once.  Android init rebinds on
+                # sys.usb.ffs.ready; do the same from a detached poller so the
+                # only recovery transport does not depend on the next reboot.
+                # The rebind needs adbd alive with both FunctionFS endpoints
+                # present.  The poller is bounded: once a second only while the
+                # boot-time transport settles (60 polls), then every 15 s; it
+                # never binds while the owner has switched the port to host,
+                # and it gives up after three consecutive failed binds so a
+                # refusing UDC cannot flood the UART record.
+                (
+                    udc_polls=0
+                    udc_failures=0
+                    while $BB kill -0 "$adbd_pid" 2>/dev/null; do
+                        udc_host=0
+                        for udc_role in /sys/class/usb_role/*/role; do
+                            [ -r "$udc_role" ] || continue
+                            [ "$($BB cat "$udc_role" 2>/dev/null)" = host ] && udc_host=1
+                        done
+                        if [ "$udc_host" -eq 0 ] &&
+                           [ -z "$($BB cat "$G/UDC" 2>/dev/null)" ] &&
+                           [ -e /dev/usb-ffs/adb/ep1 ] &&
+                           [ -e /dev/usb-ffs/adb/ep2 ]; then
+                            if echo "$udc" > "$G/UDC" 2>/dev/null; then
+                                udc_failures=0
+                                log "udc-rebound:$udc"
+                            else
+                                udc_failures=$((udc_failures + 1))
+                                log "udc-rebind-failed:$udc:$udc_failures"
+                                if [ "$udc_failures" -ge 3 ]; then
+                                    log udc-rebind-gave-up
+                                    break
+                                fi
+                            fi
+                        fi
+                        if [ "$udc_polls" -lt 60 ]; then
+                            udc_polls=$((udc_polls + 1))
+                            $BB sleep 1
+                        else
+                            $BB sleep 15
+                        fi
+                    done
+                    log udc-rebind-supervisor-exit
+                ) &
                 # Capture one bounded userspace snapshot after the host has had
                 # time to send CNXN.  Never loop: repeated ADB reconnects would
                 # otherwise flood the authoritative UART record.
@@ -2093,8 +2154,13 @@ activate_feature_transaction()
             v3_running=$(running_slot_id)
             if [ "$v3_slot" != "$v3_running" ]; then
                 "$transaction" rollback || return 1
+                # Rollback owns pending and generation.lock until retirement.
+                # Only after it succeeds, retry the shared locked publisher in
+                # this boot; the background worker may already have deferred.
+                # Isolate its globals and never run candidate health here.
+                ( ota_health_confirm_worker rollback-terminal-only )
             else
-                v3_bcb=$(/usr/local/sbin/libreecho-bootctl status) || return 1
+                v3_bcb=$(/usr/local/sbin/libreecho-bootctl status "$v3_running") || return 1
                 v3_success=$(printf '%s\n' "$v3_bcb" | $BB sed -n "s/^slot_${v3_slot}_success=//p")
                 if [ "$v3_success" = 1 ]; then
                     "$transaction" commit || return 1
@@ -2186,6 +2252,7 @@ stop_ui_voice_owners()
 start_ui_services()
 {
     [ -x /usr/local/sbin/libreecho-web ] || {
+        [ -z "${OTA_ACTIVATION_DONE:-}" ] || : > "$OTA_ACTIVATION_DONE"
         log ui-services-not-installed
         return 0
     }
@@ -2203,6 +2270,7 @@ start_ui_services()
         [ -n "$feature_error" ] || feature_error=target_activation_failed
         log ui-services-degraded-by-feature-transaction
     fi
+    [ -z "${OTA_ACTIVATION_DONE:-}" ] || : > "$OTA_ACTIVATION_DONE"
     feature_status=/data/libreecho/update/features-status
     $BB mkdir -p /data/libreecho/update
     { printf 'features_state=%s\nfeatures_error=%s\n' "$features_state" "$feature_error"; } > "$feature_status.tmp" &&
@@ -2257,11 +2325,11 @@ start_ui_services()
         if [ "$ha_enabled" -eq 1 ]; then
             log ui-home-assistant-mode-enabled
             services="logd networkd timed audiod micd waked ledd buttond btd timerd watchdogd"
-            services="$services airplayd radiod ttsd esphomed web"
+            services="$services airplayd radiod ttsd esphomed lived web"
         else
             services="logd networkd timed audiod micd waked"
             services="$services ledd buttond btd timerd watchdogd"
-            services="$services airplayd radiod ttsd web"
+            services="$services airplayd radiod ttsd lived web"
         fi
         if [ "$FEATURE_POLICY" = community-noncommercial ]; then
             log ui-services-community-noncommercial-with-wakeword
@@ -2269,11 +2337,11 @@ start_ui_services()
     else
         if [ "$ha_enabled" -eq 1 ]; then
             services="logd networkd timed audiod micd waked ledd buttond btd timerd watchdogd"
-            services="$services airplayd radiod ttsd esphomed web"
+            services="$services airplayd radiod ttsd esphomed lived web"
         else
             services="logd networkd timed audiod micd waked"
             services="$services ledd buttond btd timerd watchdogd"
-            services="$services airplayd radiod ttsd web"
+            services="$services airplayd radiod ttsd lived web"
         fi
         log ui-services-redistributable-without-wakeword
     fi
@@ -2337,9 +2405,7 @@ start_ui_services()
     [ "$feature_degraded" = 1 ] || start_persisted_feature_services
     return 0
 }
-start_ui_services &
-log ui-services-autostart-started
-
+# Define the shared terminal publisher before either asynchronous caller starts.
 ota_health_confirm_worker()
 {
     [ "$IMAGE_PROFILE" = ota ] || return 0
@@ -2634,8 +2700,11 @@ ota_health_confirm_worker()
 
     # The only authorization this worker accepts for removing a surviving live
     # record or the staged tree is the packaged helper's read-only rollback
-    # evidence: the signed staged manifest, the durable prepared journal, the
-    # BCB the bootloader fell back from, and the untouched feature state.  The
+    # evidence. For v3 this binds the complete history to the signed retained
+    # staged manifest and confirmed fallback BCB, with no live records, under
+    # generation.lock; the failed generation may already have been collected.
+    # Legacy helpers instead prove their durable prepared journal and untouched
+    # feature state. The
     # `rolled-back` record is inert history -- unsigned, in userdata, and
     # replaceable by any writer -- so its shape and selected fields are never
     # treated as authorization, and the evidence must name the same transaction
@@ -2720,6 +2789,19 @@ ota_health_confirm_worker()
     # unless the history record names the slot that actually rolled back.
     ota_rollback_resume_terminal()
     {
+        # Proof takes generation.lock. Only the synchronous foreground call
+        # may run before restore-boot-store and activate-committed finish.
+        if [ "$rollback_caller" != rollback-terminal-only ]; then
+            activation_wait=0
+            while [ -n "${OTA_ACTIVATION_DONE:-}" ] && [ ! -f "$OTA_ACTIVATION_DONE" ]; do
+                if [ "$activation_wait" -ge 60 ]; then
+                    log ota-rollback-proof-deferred-activation-busy
+                    return 0
+                fi
+                $BB sleep 1
+                activation_wait=$((activation_wait + 1))
+            done
+        fi
         resume_state=$($BB sed -n 's/^state=//p' /data/libreecho/update/state 2>/dev/null)
         case "$resume_state" in
             restarting)
@@ -2898,7 +2980,9 @@ ota_health_confirm_worker()
     # boot decides what it is for.  It runs once the running slot is known, so
     # the finalized history record it finds can be checked against the slot that
     # actually booted.
+        rollback_caller=${1:-}
     ota_rollback_resume_terminal
+    [ "$rollback_caller" != rollback-terminal-only ] || return 0
     bh_running=$running_slot
     [ -n "$bh_running" ] || bh_running=-
     bh_selected=$selected_slot
@@ -2908,6 +2992,7 @@ ota_health_confirm_worker()
         CONFIRM_MODE=ota
         log ota-health-confirm-pending
         pmsg_marker ota-health-pending
+        pending_schema=$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending)
         pending_slot=$($BB sed -n 's/^slot=//p' /data/libreecho/update/pending)
         bh_mode_value=ota
         bh_pending=$pending_slot
@@ -2996,7 +3081,17 @@ ota_health_confirm_worker()
     case "$pending_slot:$selected_slot" in
         a:a|b:b) ;;
         a:b|b:a)
-            if [ "$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending 2>/dev/null)" = 2 ]; then
+            if [ "$pending_schema" = 3 ]; then
+                # The foreground activation path owns whole-generation rollback
+                # under generation.lock. It verifies pending, records history,
+                # clears pending/pins and only then runs GC. Never move pending
+                # here: activation may be between signature verification and
+                # its manifest-hash binding, and losing the file there disables
+                # every feature for this boot. Do not compete for its lock either.
+                log ota-v3-fallback-owned-by-activation
+                return 0
+            fi
+            if [ "$pending_schema" = 2 ]; then
                 if [ -r /data/libreecho/update/feature-commit ]; then
                     # The helper acts inside the update root a UI-triggered
                     # check or install stages into: it records its fallback
@@ -3514,6 +3609,10 @@ ota_health_confirm_worker()
         echo selected_slot=$selected_slot
         echo epoch=$(date -u +%s)
         echo "failure_log=${failure_log:-none}"
+        # Ties the record to the candidate it was written for, so `status`
+        # can tell a live failure from history once a later install commits.
+        echo "transaction_id=$($BB sed -n 's/^transaction_id=//p' \
+            /data/libreecho/update/pending 2>/dev/null | $BB head -n 1)"
     } > /data/libreecho/update/restart-record.tmp &&
         $BB mv /data/libreecho/update/restart-record.tmp \
             /data/libreecho/update/restart-record
@@ -3540,6 +3639,10 @@ ota_health_confirm_worker()
 # Persistent local services (#170) wait for this marker, so they can never
 # affect a candidate's health check. A worker that reboots for a rollback never
 # writes it, which is correct: user services do not run on a failed candidate.
+OTA_ACTIVATION_DONE=/run/libreecho-control/activation-done
+start_ui_services &
+log ui-services-autostart-started
+
 OTA_HEALTH_SETTLED=${OTA_HEALTH_SETTLED:-/run/libreecho/ota-health-settled}
 if [ "$IMAGE_PROFILE" = ota ]; then
     ( ota_health_confirm_worker; : > "$OTA_HEALTH_SETTLED" ) &
