@@ -33,6 +33,31 @@ static void zero(void)
 int main(void)
 {
     clock_t start=clock();
+    /* Electrical LR4 knees through the actual packed mono path. */
+    for (int i=0;i<DRIVERS;i++) {
+        double gain=i==TOP_MID ? .18 : 1;
+        for (int hz=400;hz<=2400;hz*=6) {
+            if ((i==WOOFER && hz!=400) || (i==TWEETER && hz!=2400)) continue;
+            double db=20*log10(measure(2,-1,i,hz,0,OPEN)*sqrt(2)/(.1*gain));
+            CHECK(fabs(db+6.02)<.12);
+        }
+    }
+    /* Identity sections isolate the explicit delays from IIR group delay.
+     * Put an impulse at the end of a block and verify both ring wraps. */
+    struct renderer probe;
+    CHECK(!render_init(&probe,2));
+    for(int i=0;i<DRIVERS;i++) for(int j=0;j<4;j++)
+        probe.band[i][j]=(struct section){.b0=1};
+    const int expected[]={0,8,16,0,16};
+    memset(in,0,sizeof(in));
+    in[766]=in[767]=.1f;
+    CHECK(!render(&probe,in,768,out,384,false,OPEN,true));
+    for(int i=0;i<DRIVERS;i++) CHECK((out[383][i]>0)==(expected[i]==0));
+    memset(in,0,sizeof(in));
+    CHECK(!render(&probe,in,768,out,384,false,OPEN,true));
+    for(int n=0;n<384;n++) for(int i=0;i<DRIVERS;i++)
+        CHECK(expected[i]==n+1 ? out[n][i]==838861 : out[n][i]==0);
+    puts("PASS packed LR4 knees 400/2400 Hz, relative delays 0/8/16/0/16 samples");
     double bass=measure(2,-1,WOOFER,80,1,OPEN);
     double wall=measure(2,-1,WOOFER,80,1,WALL), corner=measure(2,-1,WOOFER,80,1,CORNER);
     CHECK(bass>.03 && bass>wall && wall>corner && corner>.01);

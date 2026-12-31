@@ -12,8 +12,12 @@ straight to a PCM device. No sound device, microphone or file I/O is present.
 The renderer folds stereo common content to bass and centre, steers the
 high-passed side signal through two delayed taps for ambience, and retains
 native height content with the stereo effect off. It interpolates width and
-room trim, preserving all filter state across block boundaries. Fourth-order
-crossovers and an envelope limiter are illustrative, **not** driver protection.
+room trim, preserving all filter state across block boundaries. The test profile uses
+independently designed LR4 sections at 400 and 2400 Hz, retaining the 38 Hz
+lab woofer high-pass. Relative delays in driver order are 0/8/16/0/16 samples
+before limiting. These are not the net acoustic delays. The proposed shelf
+boosts are excluded. Neither these filters nor the fixture limiter constitute
+driver protection or measured stock parity.
 Manual placement options trim the woofer only. No automatic room selection,
 excursion model, calibrated EQ, voice-coil estimate or release approval.
 

@@ -10,6 +10,7 @@ struct section { float b0,b1,b2,a1,a2,z1,z2; };
 struct renderer {
     struct section band[DRIVERS][4];
     float history[1024], side_lp, envelope[DRIVERS], width, bass;
+    float delay[DRIVERS][16];
     unsigned cursor, channels;
     bool latched;
 };
@@ -34,8 +35,8 @@ static inline int render_init(struct renderer *r, unsigned channels)
     *r = (struct renderer){.bass=1,.channels=channels};
     if (channels!=2 && channels!=6 && channels!=10) { r->latched=true; return -1; }
     for (int i=0;i<DRIVERS;i++) {
-        float low = i==WOOFER ? 38 : i==TWEETER ? 3200 : 180;
-        float high = i==WOOFER ? 180 : 3200;
+        float low = i==WOOFER ? 38 : i==TWEETER ? 2400 : 400;
+        float high = i==WOOFER ? 400 : 2400;
         r->band[i][0]=r->band[i][1]=crossover(low,true);
         r->band[i][2]=r->band[i][3]=i==TWEETER ?
             (struct section){.b0=1} : crossover(high,false);
@@ -87,6 +88,17 @@ static inline int render(struct renderer *r, const float *input, size_t count,
             float y=feed[i];
             for (int j=0;j<4;j++) y=apply(&r->band[i][j],y);
             if (!isfinite(y)) goto fail;
+            /* Relative phase compensation at 48 kHz, separate from ambience.
+             * Read before write: a full ring is exactly 16 samples. */
+            static const unsigned lag[DRIVERS]={
+                [TWEETER]=8, [RIGHT_MID]=16, [LEFT_MID]=16
+            };
+            if (lag[i]) {
+                float delayed=r->delay[i][(k+16-lag[i])&15];
+                r->delay[i][k&15]=y;
+                y=delayed;
+                if (!isfinite(y)) goto fail;
+            }
             float env=fmaxf(fabsf(y),.99975f*r->envelope[i]);
             r->envelope[i]=env;
             y*=.2f/fmaxf(.2f,env);
