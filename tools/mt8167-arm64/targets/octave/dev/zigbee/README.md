@@ -18,7 +18,13 @@ inputs with low output latches. The conservative GPIO1-low prerequisite
 therefore failed. Stock SWCLK default-state 0 is logical metadata, not a
 measurement of the trigger level or proof of its active polarity. Establish
 normal startup strap behavior before considering a reset. Never infer that a
-low latch drives an input low.
+low latch drives an input low. The Lidar `reset_chip()` selects high for
+normal startup and low for its bootloader. This conflicts with assuming low
+is normal here; neither level is established for PRQ. `descriptor_bias`
+reports GPIO v2 flags only. All three were unknown on the Studio. Do not
+interpret unknown as disabled. The optional kernel `octave_radio_bias`
+snapshot reports pull enable, pull direction (1 = up when enabled) and
+input enable separately. None of these determines radio polarity.
 
 ## Radio startup evidence (offline)
 

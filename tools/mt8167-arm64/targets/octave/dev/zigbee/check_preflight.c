@@ -7,6 +7,7 @@
 #undef main
 
 static int busy = -1, wrong_chip, fail;
+static unsigned bias;
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
     assert(fd == 42);
@@ -19,6 +20,7 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     } else {
         assert(request == GPIO_V2_GET_LINEINFO_IOCTL);
         struct gpio_v2_line_info *l = va_arg(ap, struct gpio_v2_line_info *);
+        l->flags = bias;
         if ((int)l->offset == busy) l->flags = GPIO_V2_LINE_FLAG_USED;
     }
     va_end(ap);
@@ -44,6 +46,11 @@ int main(void)
     assert(check(SW RESET)==2);
     assert(check(SW RESET RX SW)==2);
     assert(check(SW RESET RX "truncated")==2);
+    bias=GPIO_V2_LINE_FLAG_BIAS_PULL_UP; assert(check(SW RESET RX)==0);
+    bias=GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN; assert(check(SW RESET RX)==0);
+    bias=GPIO_V2_LINE_FLAG_BIAS_DISABLED; assert(check(SW RESET RX)==0);
+    bias|=GPIO_V2_LINE_FLAG_BIAS_PULL_UP; assert(check(SW RESET RX)==2);
+    bias=0;
     busy=13; assert(check(SW RESET RX)==1);
     busy=-1; wrong_chip=1; assert(check(SW RESET RX)==2);
     wrong_chip=0; fail=1; assert(check(SW RESET RX)==2);

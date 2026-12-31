@@ -30,8 +30,16 @@ static int inspect(FILE *pads, int chip)
         struct gpio_v2_line_info li = {.offset = pin};
         if (ioctl(chip, GPIO_V2_GET_LINEINFO_IOCTL, &li)) return 2;
         int used = !!(li.flags & GPIO_V2_LINE_FLAG_USED);
-        printf("pin=%u mux=%u output=%u latch=%u input=%u used=%d\n",
-               pin, mux, output, latch, input, used);
+        unsigned bias = li.flags & (GPIO_V2_LINE_FLAG_BIAS_PULL_UP |
+                                    GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN |
+                                    GPIO_V2_LINE_FLAG_BIAS_DISABLED);
+        const char *hint = "unknown";
+        if (bias == GPIO_V2_LINE_FLAG_BIAS_PULL_UP) hint = "up";
+        else if (bias == GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN) hint = "down";
+        else if (bias == GPIO_V2_LINE_FLAG_BIAS_DISABLED) hint = "disabled";
+        else if (bias) return 2;
+        printf("pin=%u mux=%u output=%u latch=%u input=%u used=%d descriptor_bias=%s\n",
+               pin, mux, output, latch, input, used, hint);
         if (used || output || mux != (pin == 34) || input != (pin != 1))
             hold |= bit;
     }
