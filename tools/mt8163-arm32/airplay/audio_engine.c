@@ -3770,6 +3770,16 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		start_began_ns = le_ad_now_ns();
 		g_output_start_due_ns = start_began_ns + g_output_start_est_ns;
 		airplay_delay_publish(NULL, sources);
+		/* Do not start a local stream on the short silent lead alone.
+		 * Mixer verification/unmute can take longer than its 21 ms and
+		 * underrun before the first speech write (PCM_NORESTART returns
+		 * EPIPE, possibly with an empty TinyALSA error string).  Keep ALSA
+		 * PREPARED until both writes are queued.  3072 frames fit both the
+		 * S32 SRAM ring and the S16 fallback.  Network timing paths retain
+		 * their original first-write start and have no silent lead. */
+		lead_wanted = cue_lead_wanted(sources, root);
+		config.start_threshold = lead_wanted
+			? OUTPUT_CUE_LEAD_FRAMES + PERIOD_SIZE : 1U;
 #ifdef LIBREECHO_TARGET_LIDAR
 		if (!pcm) {
 			if (arm_output_controls(card) < 0) {
@@ -3807,16 +3817,6 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		}
 		SENDSPIN_TRACE("s-armed");
 		airplay_delay_publish(NULL, sources);
-		/* Do not start a local stream on the short silent lead alone.
-		 * Mixer verification/unmute can take longer than its 21 ms and
-		 * underrun before the first speech write (PCM_NORESTART returns
-		 * EPIPE, possibly with an empty TinyALSA error string).  Keep ALSA
-		 * PREPARED until both writes are queued.  3072 frames fit both the
-		 * S32 SRAM ring and the S16 fallback.  Network timing paths retain
-		 * their original first-write start and have no silent lead. */
-		lead_wanted = cue_lead_wanted(sources, root);
-		config.start_threshold = lead_wanted
-			? OUTPUT_CUE_LEAD_FRAMES + PERIOD_SIZE : 1U;
 		pcm = open_output_pcm(card, device, &config);
 		if (!pcm || !pcm_is_ready(pcm)) {
 			fprintf(stderr, "audio-engine: PCM %u,%u unavailable: %s\n",
