@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+umask 077
+B=/bin/busybox
+export PATH=/bin:/sbin:/usr/bin HOME=/data/libreecho TMPDIR=/data/libreecho/tmp
+$B mkdir -p /data
+$B mount -t tmpfs -o size=32m,nosuid,nodev,noexec,mode=0755 tmpfs /data
+$B mkdir -p /data/libreecho/config /data/libreecho/secrets /data/libreecho/log /data/libreecho/tmp /run/libreecho
+$B chmod 755 /run
+$B chown -R 1001:1001 /data/libreecho /run/libreecho
+$B ip link set lo up
+$B mkdir -m 755 /run/octave-net
+$B ln -s /run/octave-net/network.sock /run/libreecho/network.sock
+/bin/sh /sbin/octave-services </dev/null >/run/octave-services.log 2>&1 &
+cd /data/libreecho
+start(){ /sbin/octave-drop /usr/bin/libreecho-"$@" </dev/null >"/run/$1.log" 2>&1 & }
+start logd --foreground --log-dir /data/libreecho/log --sock /run/libreecho/log.sock
+start timerd --foreground --state /data/libreecho/config/timers.json --socket /run/libreecho/timer.sock
+start web --backend linux --listen 127.0.0.1:8080 --web-root /usr/local/share/libreecho/web --users-file /data/libreecho/secrets/users.json --config /data/libreecho/config/runtime.json
+n=0
+while [ $n -lt 25 ]; do
+ if $B wget -q -O /run/setup-check http://127.0.0.1:8080/initial-setup.html && $B cmp /run/setup-check /usr/local/share/libreecho/web/initial-setup.html && $B wget -q -O /dev/null http://127.0.0.1:8080/api/v1/config && [ -S /run/libreecho/log.sock ] && [ -S /run/libreecho/timer.sock ]; then
+  echo 'OCTAVE-V9 setup HTML byte-match + config HTTP + timer/log sockets OK' >/dev/kmsg;exit 0
+ fi
+ n=$((n+1));$B sleep 1
+done
+echo 'OCTAVE-V9 service health failed' >/dev/kmsg;exit 1

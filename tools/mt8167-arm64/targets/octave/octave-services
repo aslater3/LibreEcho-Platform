@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+B=/bin/busybox
+umask 077
+# No credentials in the image. This entire profile lives on RAM only.
+$B mkdir -m 700 /run/wifi7
+cd /run/wifi7
+printf 'ctrl_interface=/run/wifi7/ctrl\nupdate_config=1\n' >net.conf
+for n in $($B seq 1 30); do
+ if [ -c /dev/snd/controlC0 ] && [ ! -f attempted ]; then
+  : >attempted
+  $B chown 1001:1001 /dev/snd/controlC0
+  $B chmod 600 /dev/snd/controlC0
+  /sbin/octave-drop /usr/bin/libreecho-audiod </dev/null >/run/audio.log 2>&1 &
+ fi
+ if [ -e /sys/class/net/wlan0 ] && [ ! -f wifi-started ]; then
+  : >wifi-started
+  $B ip link set wlan0 up || continue
+  /sbin/wpa_supplicant -i wlan0 -Dnl80211 -c /run/wifi7/net.conf </dev/null >/run/wpa.log 2>&1 &
+ fi
+ if [ -S ctrl/wlan0 ] && [ ! -f net-started ]; then
+  : >net-started
+  /usr/bin/libreecho-networkd --foreground --interface wlan0 --wpa-ctrl /run/wifi7/ctrl/wlan0 --socket /run/octave-net/network.sock --recovery-disabled </dev/null >/run/networkd.log 2>&1 &
+  $B udhcpc -f -i wlan0 -s /sbin/octave-lease -p /run/wifi7/dhcp.pid -t 3 -A 5 </dev/null >/run/dhcp.log 2>&1 &
+ fi
+ if [ -S /run/octave-net/network.sock ]; then
+  $B chgrp 1001 /run/octave-net/network.sock
+  [ ! -S /run/libreecho/audio.sock ] || exit 0
+ fi
+ $B sleep 1
+done

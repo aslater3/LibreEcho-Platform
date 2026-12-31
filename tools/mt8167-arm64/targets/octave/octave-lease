@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+B=/bin/busybox
+[ "$interface" = wlan0 ] || exit 1
+case "$1" in
+bound|renew)
+ $B ifconfig wlan0 "$ip" netmask "$subnet" up
+ $B ip route replace default via "${router%% *}" dev wlan0
+ for ns in $dns; do case $ns in *[!0-9.]*) continue;; esac; echo "nameserver $ns"; done > /etc/resolv.conf
+ ;;
+deconfig) $B ip -4 addr flush dev wlan0;;
+esac
