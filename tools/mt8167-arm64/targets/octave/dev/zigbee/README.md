@@ -1,8 +1,20 @@
 # OCTAVE PRQ Zigbee: offline passive-map port
 
-Status: **host-tested offline decoder; hardware/service integration HOLD**.
-Nothing here opens a UART, GPIO, rfkill, TCP listener, joins a network, uploads
-firmware, or starts hubd. This is not an enabled radio service or image payload.
+Status: **Passive RX tested, no bytes observed; active transport unverified**.
+`rx.c --listen` opens UART2 read-only and temporarily sets its termios.
+The Lidar bridge tests use loopback and emulated serial devices only.
+
+## Stock transport selection
+
+With `dissect.extfs==3.15` in a private virtual environment, run
+`python stock_profile.py /path/to/verified-backup` (containing `partitions.json`
+and `mmcblk0.img`). The tool reads five migration flags and the two system
+slots' mux service declarations. No radio NVRAM or network database is needed.
+On the PRQ backup all five flags indicated success and both slots mapped
+UART2 to Thread 0 and Zigbee 2. The legacy NCP record predates migration.
+Prioritize DSR mux validation rather than assuming Lidar direct ASH/EZSP.
+The service interface numbers alone do not establish the wire framing.
+No backup classification authorizes UART TX, resets, or firmware replacement.
 
 ## Reproducible host test
 
