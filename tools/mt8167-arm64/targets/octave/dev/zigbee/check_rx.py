@@ -28,4 +28,21 @@ assert run(frame(0)+frame(2)*2)==(0,[1,0,2,0])
 assert run(frame(2)[:-1])==(0,empty)
 assert run(b'~'+b'x'*3000+frame(2))==(0,[0,0,1,0])
 assert run(b'x'*65536+frame(0))==(0,empty)
+def event_frame(p):
+    raw = p + fcs(p).to_bytes(2, 'little')
+    return b'~' + raw.replace(b'}', b'}]').replace(b'~', b'}^') + b'~'
+
+
+def events(data, boot, keepalive):
+    result = subprocess.check_output(sys.argv[1:] + ['--replay-events'], input=data, timeout=5)
+    assert json.loads(result) == dict(boot_candidates=boot, keepalive_candidates=keepalive)
+
+
+boot = bytes([0xa0, 6, 0x72]) + bytes(16)
+reply = event_frame(bytes([0xb0, 0x81, 0x78]))
+events(event_frame(boot) + reply + event_frame(boot), 2, 1)
+events(event_frame(boot[:-1]) + reply[:-1], 0, 0)
+events(event_frame(bytes([0xb0, 0x80, 0x78])), 0, 0)
+events(b'x'*65536 + reply, 0, 0)
+print('PASS offline event counters: mixed stream, minimum length, partial frame, request vs response, cap')
 print('PASS RX replay: ASH, two IIDs, truncation, overflow recovery and byte cap')

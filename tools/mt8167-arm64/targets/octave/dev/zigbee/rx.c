@@ -2,6 +2,7 @@
 // No UART data writes or frame logging. Flow mode can assert physical RTS.
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -15,7 +16,7 @@
 #include <stdlib.h>
 #include <errno.h>
 struct stream {
-    unsigned n,escape,bad,started,ash,hdlc[4],bytes;
+    unsigned n,escape,bad,started,ash,hdlc[4],bytes,boot,keepalive;
     uint8_t data[2048];
 };
 static void frame(struct stream *s)
@@ -30,8 +31,16 @@ static void frame(struct stream *s)
         }
     }
     if(!a && s->n<=256) s->ash++;
-    if(s->started && h==0xf0b8 && s->n>=4 && (s->data[0]>>6)==2)
-        s->hdlc[(s->data[0]>>4)&3]++;
+    if(s->started && h==0xf0b8 && s->n>=4 && (s->data[0]>>6)==2) {
+        const uint8_t *p=s->data;
+        unsigned iid=(p[0]>>4)&3;
+        s->hdlc[iid]++;
+        /* Stock mux callback, canonical encodings only. Require room for
+         * both trailing fields; never return the radio's random value. */
+        if(iid==2 && s->n>=3+16+2 && p[1]==6 && p[2]==0x72 &&
+           p[5]!=4 && p[10]==0) s->boot++;
+        if(iid==3 && s->n>=5 && p[1]==0x81 && p[2]==0x78) s->keepalive++;
+    }
 }
 static void feed(struct stream *s,uint8_t c,int ash)
 {
@@ -77,11 +86,12 @@ int main(int argc,char **argv)
     int flow=!strcmp(argv[1],"--listen-dsr-flow");
     int dsr=flow || !strcmp(argv[1],"--listen-dsr");
     int live=dsr || !strcmp(argv[1],"--listen");
-    if(!live && strcmp(argv[1],"--replay")) return 2;
+    int events=!strcmp(argv[1],"--replay-events");
+    if(!live && !events && strcmp(argv[1],"--replay")) return 2;
     int fd=0,rc=0;
     struct termios orig;
     if(live) {
-        struct utsname u;char path[512];
+        struct utsname u;char path[PATH_MAX];
         if(uname(&u)||(strcmp(u.release,"6.18.65-octave-usb-v14") &&
                        strcmp(u.release,"6.18.65-octave-usb-v14-id"))||
            !realpath("/sys/class/tty/ttyS2/device",path)||
@@ -123,6 +133,11 @@ int main(int argc,char **argv)
     if(live && tcsetattr(fd,TCSANOW,&orig)) rc=9;
     close(fd);
     if(rc) return rc;
+    if(events) {
+        printf("{\"boot_candidates\":%u,\"keepalive_candidates\":%u}\n",
+               mux.boot,mux.keepalive);
+        return 0;
+    }
     printf("{\"bytes\":%u,\"ash_crc\":%u,\"hdlc_iid\":[%u,%u,%u,%u]}\n",
         s.bytes,s.ash,mux.hdlc[0],mux.hdlc[1],mux.hdlc[2],mux.hdlc[3]);
     return 0;

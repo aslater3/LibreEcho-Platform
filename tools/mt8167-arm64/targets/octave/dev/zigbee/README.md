@@ -4,6 +4,27 @@ Status: **Passive RX tested, no bytes observed; active transport unverified**.
 `rx.c --listen` opens UART2 read-only and temporarily sets its termios.
 The Lidar bridge tests use loopback and emulated serial devices only.
 
+## Radio startup evidence (offline)
+
+The stock PRQ `zb_mux` calls its reset helper at 0x2daa after configuring
+the reset path. The NLI connection handler can also call it at 0x4092
+after the first connection opens the combined device with reset enabled.
+The helper requests logical state 0, then 100 sleeps of 1000 us, then
+logical state 1. These are rfkill requests, **not measured GPIO levels**.
+Do not assume a fixed rfkill index or touch SWCLK. No reset runs in `rx.c`.
+
+Run `python3 -B verify_stock.py /private/path/to/zb_mux [qemu-aarch64] /path/to/rx`
+with `unicorn==2.1.4` in a disposable environment. The digest-pinned ARM
+routines at 0x3c20 and 0x27b0 execute in emulation with mocked logging,
+writes and delays. Synthetic HDLC frames exercise the real CRC and event
+parser. `--replay-events` reads stdin only. It counts candidate IID2 boot
+indications (command 6, property 0x72, byte 5 != 4, byte 10 == 0) and IID3
+0x3c01 responses, not 0x3c00 requests. It requires canonical encodings and
+at least 16 bytes after the boot property; it does not emit payloads.
+The ordinary replay and listening JSON are unchanged. These tests establish
+recognition, not the first packet on the wire, electrical polarity, radio
+firmware version or network readiness. Never commit the vendor executable.
+
 ## Optional flow-control bench test (not in the RX-only image)
 
 The PRQ stock UART2 default group selects RX34, TX35, CTS5 and RTS6,
