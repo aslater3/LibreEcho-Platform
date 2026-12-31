@@ -4,6 +4,23 @@ Status: **Passive RX tested, no bytes observed; active transport unverified**.
 `rx.c --listen` opens UART2 read-only and temporarily sets its termios.
 The Lidar bridge tests use loopback and emulated serial devices only.
 
+## Optional flow-control bench test (not in the RX-only image)
+
+The PRQ stock UART2 default group selects RX34, TX35, CTS5 and RTS6,
+all function 1. The stock mux configures 921600 with CRTSCTS on the UART;
+115200 is used for its PTYs. `--listen-dsr` uses 921600 without flow control.
+`--listen-dsr-flow` requires all three RX/CTS/RTS cells, requests CRTSCTS,
+checks termios readback, and reports counts only. No serial bytes are written.
+**RTS is a physical output**, potentially driven as soon as the mux is selected.
+Do not treat booting this variant as passive inspection or run it automatically.
+
+For offline review only, include Linux `radio-flow.dtsi` after `radio-rx.dtsi`
+in a disposable PRQ stage. Use `python3 -B check_radio_flow.py stock.dtb
+baseline.dtb candidate.dtb` from Linux `libreecho/targets/octave/prq-dev` with
+the known RX-only baseline and identical ramdisk. This checks stock pin selection
+and rejects unrelated changes, including TX. It cannot establish line ownership,
+voltage, handshake or radio identity. Recheck the final packaged DT separately.
+
 ## Stock transport selection
 
 With `dissect.extfs==3.15` in a private virtual environment, run

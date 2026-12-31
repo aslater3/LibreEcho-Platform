@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Passive diagnostic only. Never report frame contents or transmit bytes.
+// No UART data writes or frame logging. Flow mode can assert physical RTS.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +50,16 @@ static long long ms(void)
     if(clock_gettime(CLOCK_MONOTONIC,&t)) exit(3);
     return (long long)t.tv_sec*1000+t.tv_nsec/1000000;
 }
+static int cell(const char *path,unsigned int value)
+{
+    uint8_t data[5];
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) return 0;
+    ssize_t n=read(fd,data,sizeof data);
+    close(fd);
+    return n==4 && !data[0] && !data[1] && data[2]==(value>>8) && data[3]==(value&255);
+}
+
 int main(int argc,char **argv)
 {
     struct rlimit none={0,0};
@@ -64,7 +74,8 @@ int main(int argc,char **argv)
         if(s.ash!=1) return 1;
         puts("PASS ASH framing");return 0;
     }
-    int dsr=!strcmp(argv[1],"--listen-dsr");
+    int flow=!strcmp(argv[1],"--listen-dsr-flow");
+    int dsr=flow || !strcmp(argv[1],"--listen-dsr");
     int live=dsr || !strcmp(argv[1],"--listen");
     if(!live && strcmp(argv[1],"--replay")) return 2;
     int fd=0,rc=0;
@@ -75,14 +86,20 @@ int main(int argc,char **argv)
                        strcmp(u.release,"6.18.65-octave-usb-v14-id"))||
            !realpath("/sys/class/tty/ttyS2/device",path)||
            (!strstr(path,"/11007000.serial/") && !strstr(path,"/11007000.uart/"))) return 4;
+#define GROUP "/proc/device-tree/soc/pinctrl@1000b000/octave-zb-rx/"
+        if(flow && (!cell(GROUP "pins-rx/pinmux",0x2201) ||
+                    !cell(GROUP "pins-cts/pinmux",0x501) ||
+                    !cell(GROUP "pins-rts/pinmux",0x601))) return 4;
         fd=open("/dev/ttyS2",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_NOCTTY|O_CLOEXEC);
         if(fd<0||ioctl(fd,TIOCEXCL)||tcgetattr(fd,&orig)) return 5;
         struct termios t=orig;
         cfmakeraw(&t);t.c_cflag&=~(CRTSCTS|CSTOPB|HUPCL);t.c_cflag|=CLOCAL|CREAD;
         t.c_iflag&=~(IXON|IXOFF|IXANY);
+        if(flow) t.c_cflag|=CRTSCTS;
         speed_t speed=dsr?B921600:B115200;
         if(cfsetspeed(&t,speed)||tcsetattr(fd,TCSANOW,&t)) return 6;
-        if(tcgetattr(fd,&t)||cfgetospeed(&t)!=speed||cfgetispeed(&t)!=speed) {
+        if(tcgetattr(fd,&t)||cfgetospeed(&t)!=speed||cfgetispeed(&t)!=speed||
+           !!(t.c_cflag&CRTSCTS)!=flow) {
             if(tcsetattr(fd,TCSANOW,&orig)) return 9;
             return 6;
         }
