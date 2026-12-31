@@ -29,7 +29,7 @@ for script in octave-ui octave-services octave-lease; do
  sh -n "$platform/$script"; install -m755 "$platform/$script" root/sbin/
 done
 cp -a "$ui/web" root/usr/local/share/libreecho/
-make -s -C "$ui" -j4 BUILD="$PWD/arm" TARGET=octave CC='zig cc -target aarch64-linux-musl' CFLAGS='-Os -ffunction-sections -fdata-sections' LDFLAGS='-static -s -Wl,--gc-sections' CPPFLAGS=-D_DEFAULT_SOURCE SOURCE_COMMIT="$(git -C "$ui" rev-parse HEAD)" SOURCE_DIRTY=true SOURCE_DIGEST="$(sha256sum "$ui/src/backend_linux.c" | cut -d' ' -f1)" "$PWD"/arm/libreecho-{web,networkd,timerd,logd}
+make -s -C "$ui" -j4 CROSS_COMPILE= BUILD="$PWD/arm" TARGET=octave CC='zig cc -target aarch64-linux-musl' CFLAGS='-Os -ffunction-sections -fdata-sections' LDFLAGS='-static -s -Wl,--gc-sections' CPPFLAGS=-D_DEFAULT_SOURCE SOURCE_COMMIT="$(git -C "$ui" rev-parse HEAD)" SOURCE_DIRTY=true SOURCE_DIGEST="$(sha256sum "$ui/src/backend_linux.c" | cut -d' ' -f1)" "$PWD"/arm/libreecho-{web,networkd,timerd,logd}
 "${cc[@]}" -I"$ui/src" -I"$ui/src/adapter" "$ui/ports/octave/audio.c" "$ui/src/adapter/adapter_server.c" "$ui/src/json.c" -o arm/libreecho-audiod
 install -m755 arm/libreecho-* root/usr/bin/
 for bin in root/init root/usr/bin/*; do readelf -h "$bin" | grep AArch64; done
