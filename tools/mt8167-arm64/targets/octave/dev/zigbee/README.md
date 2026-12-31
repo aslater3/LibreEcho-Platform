@@ -1,0 +1,77 @@
+# OCTAVE PRQ Zigbee: offline passive-map port
+
+Status: **host-tested offline decoder; hardware/service integration HOLD**.
+Nothing here opens a UART, GPIO, rfkill, TCP listener, joins a network, uploads
+firmware, or starts hubd. This is not an enabled radio service or image payload.
+
+## Reproducible host test
+
+From the Platform repository root:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tools/mt8167-arm64/targets/octave/dev/zigbee -p 'test_*.py' -v
+```
+
+Tests compile `tap-decode.c` with host gcc `-Wall -Wextra -Werror -O2` into a
+TemporaryDirectory, then feed synthetic ASH/EZSP NCP-to-host bytes on stdin.
+No real captures, credentials, firmware, radio interfaces or sockets are used.
+The tests cover versions 7/8/14, bounded node tables, broken/cancelled/truncated
+frames, ZDO neighbour links, route records, joins/leaves, and hostile strings.
+Decoder JSON follows the Lidar passive map format consumed by the hub UI.
+
+To decode an owner-provided offline NCP-to-host capture, compile the C file to
+a scratch directory, then run `octave-tap tap-decode < capture.bin`. No other
+subcommands exist. Offline time is fixed at 100, matching upstream replay:
+`seen` is a replay clock, not a real timestamp. The default coordinator node is
+synthetic initial state, not evidence a coordinator or radio was observed.
+
+## Source provenance (local evidence only)
+
+- Inspected Platform snapshot: `711d45819074a8c2d45e8277eb9829c321352b80`.
+- Platform #373 merged at `f92e561fbbcee7f65204b3af933ad79217896441`.
+- Latest local change to `tools/mt8167-arm64/efr32/zigbee_tap.h`:
+  `d7479fd1f8b323e6eb2c74f993a8237bf0d14ce4` (ZHA pairing indicator).
+- `zigbee_tap.h` is included directly from the shared efr32 directory;
+  `test_tap.py` adapts its `test_zigbee_tap.py` passive decoder tests only.
+  TCP bridge, PTY, LED and service tests are intentionally not carried over.
+- `bridge-check.py` exercises the shared Lidar tests with PTYs in a disposable
+  copy, changing the TCP bind to loopback only. No live radio or LAN listener.
+- UI #627 is a supplied context identifier, not independently verified here.
+  No UI files or image-builder target restrictions were modified.
+
+## Stock OCTAVE board evidence
+
+Source: owner-local stock `board15.dts`
+SHA-256: `73656087ef4b0022ae715ab8d51faca1fffe5358fc30e504a1dc88c5888416f3`.
+
+| Evidence | Observation | Boundary |
+| --- | --- | --- |
+| lines 1493-1506 | uart2 at 0x11007000, enabled, current-speed 0x1c200 | Does not prove tty numbering, ownership or physical connection |
+| lines 2873-2879 | zigbee_swclk rfkill, GPIO controller phandle 0x13, offset 1, flags 0, default-state 0 | DT metadata; not permission to drive it |
+| lines 2881-2887 | zigbee_reset rfkill, same controller, offset 13, flags 0, default-state 1 | DT metadata; reset polarity/timing unvalidated |
+| lines 3050-3055 | amazon,zigbee_pti enabled, frame GPIO offset 0x62 | PTI is not the EZSP UART transport |
+
+The Lidar tool in Platform #373 uses UART2, `/dev/ttyS2`, 115200 without
+hardware flow control, SWCLK offset 1 and RESET offset 13. These overlap the
+OCTAVE stock metadata, making the passive parser reusable; they do **not**
+prove OCTAVE has the same populated radio, bootloader, firmware protocol,
+reset pull-up behaviour, chip ordering or Linux GPIO numbering. In particular,
+Lidar's held-reset lifetime requirement must not be assumed for OCTAVE.
+
+## Remaining acceptance gates (not executed)
+
+1. Confirm populated OCTAVE PRQ radio and firmware identity from owner evidence.
+2. Prove UART and GPIO controller identities, pinctrl, reset lifetime and rfkill
+   ownership before defining any OCTAVE hardware backend.
+3. Resolve the existing Lidar-only image-builder, verifier and hubd contracts;
+   no target restriction is bypassed by this offline port.
+4. Independently review UI #627 status/API compatibility and actual packaging.
+5. Require separately authorized hardware work for runtime/physical validation.
+
+Stock `init.zb_mux.rc` maps `/dev/ttyMT2` to OpenThread interface 0 and
+Zigbee interface 2, gated by migration. Both a dual-PAN RCP and an xNCP GBL
+exist in the stock system. Neither identifies the currently running radio.
+`test_mux.py` tests a candidate Spinel HDLC discriminator, not the vendor mux
+or a Zigbee stack. Never assume that an HDLC frame is EZSP, send probes to
+an unidentified interface, or replace radio firmware to resolve uncertainty.
