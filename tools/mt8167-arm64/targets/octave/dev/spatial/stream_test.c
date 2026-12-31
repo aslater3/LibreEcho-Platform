@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: MIT
 #include <assert.h>
 #include <stdio.h>
-#include "stream.h"
+#include "output_s16.h"
+static void output_edges(void)
+{
+    struct pcm_block block = {.words={{-8388608,8388607,-128,128,127,0}},.frames=2};
+    struct octave_s16 out;
+    const unsigned char want[12]={0,128,255,127,255,255,1,0,0,0,0,0};
+    assert(!octave_s16_encode(&block,&out) && out.frames==2);
+    assert(!memcmp(out.bytes,want,12));
+    for (unsigned i=0;i<3;i++) {
+        block.words[1][5]=i==0;
+        block.words[1][4]=i==1 ? -8388609 : i==2 ? 8388608 : 0;
+        assert(octave_s16_encode(&block,&out)<0 && !out.frames);
+        for (size_t j=0;j<sizeof(out);j++) assert(!((uint8_t *)&out)[j]);
+    }
+}
 #ifdef NDEBUG
 #error Tests require assertions
 #endif
@@ -40,6 +54,15 @@ static void trial(unsigned ch)
             done+=n;
             assert(frames+out.frames==done/(ch*2));
             assert(!memcmp(expected+frames,out.words,out.frames*sizeof(out.words[0])));
+            struct octave_s16 pcm;
+            assert(!octave_s16_encode(&out,&pcm) && pcm.frames==out.frames);
+            for (size_t k=0;k<pcm.frames;k++) {
+                for (unsigned j=0;j<SLOT_COUNT;j++) {
+                    long v=lround(expected[frames+k][j]/256.0);
+                    unsigned word=pcm.bytes[k][2*j] | (pcm.bytes[k][2*j+1]<<8);
+                    assert(word==(uint16_t)v);
+                }
+            }
             frames+=out.frames;
         }
         assert(frames==N && !s.pending && s.dsp.latched);
@@ -57,4 +80,4 @@ static void trial(unsigned ch)
     }
     printf("PASS %u channels: %u byte offsets x %d frames, five active slots, slot 6 silent, fault latch\n",ch,2*ch,N);
 }
-int main(void) { trial(2); trial(6); trial(10); }
+int main(void) { output_edges(); trial(2); trial(6); trial(10); }
