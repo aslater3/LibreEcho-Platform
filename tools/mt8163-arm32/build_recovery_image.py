@@ -64,7 +64,7 @@ EVT_PADDED_SIZE = 0x10000
 ZIMAGE_MAGIC = 0x016F2818
 
 STOCK_EVT_SHA256 = "f44630ba28f503dd7503bc7cffa2ee96a319acf2f58f1456bb6f5ff23d57dee1"
-RECOVERY_INIT_SHA256 = "6149b81be9053b593408d04ce9b6cceb33c78fda9eec805f98303eb048066d8e"
+RECOVERY_INIT_SHA256 = "900fecf51df82ba9d4bccc309585a8e3050122b52536eecd57e1b319855344bf"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 PROVEN_ZIMAGE_SHA256 = "4e144959eb0ffaee91b37d05a0f871863a74f4abb1bad0474c2fec358d5176a6"
 PROVEN_SYSTEM_MAP_SHA256 = "527292112edd28e8facf2998eefe2224b08a05b193efc73634cd998e9113ba95"
@@ -916,11 +916,26 @@ def add_target_identity(stage: Path, manifest: dict[str, object],
             overlay["default.prop"] = {"sha256": sha256(data), "size": len(data), "mode": "0644"}
 
 
+def add_voice_front_end(stage: Path, manifest: dict[str, object],
+                        target: str, channel: str) -> None:
+    profile = os.environ.get("LIBREECHO_VOICE_FRONT_END", "off")
+    if profile == "off":
+        return
+    if (profile, target, channel) != ("radar-v1", "radar_puffin", "dev"):
+        raise ValueError("unsupported voice front-end profile, target or channel")
+    marker = stage / "etc/libreecho/voice-front-end"
+    with marker.open("xb") as out:
+        out.write(b"radar-v1\n")
+    marker.chmod(0o644)
+    manifest["voice_front_end"] = profile
+
+
 def add_ota_tools(stage: Path, bootctl: Path, verifier: Path, public_key: Path,
                   image_profile: str, service_profile: str, feature_policy: str,
                   update_channel: str, manifest: dict[str, object],
                   target: str = "radar_puffin", descriptor_sha256: str | None = None) -> None:
     add_target_identity(stage, manifest, target, descriptor_sha256)
+    add_voice_front_end(stage, manifest, target, update_channel)
     sources = (
         ("bootctl", bootctl, "usr/local/sbin/libreecho-bootctl",
          "/lib/ld-musl-armhf.so.1", ("libc.musl-armv7.so.1",), True),

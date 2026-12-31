@@ -90,8 +90,9 @@
 #define OUTPUT_DRAIN_SLICE_US 5000U
 /*
  * Silent lead-in queued ahead of the first period when an output starts for
- * local audio (a cue from idle).  The DMA starts with the first write, but the
- * DAC mute is released only after the codec verify and the unmute ioctl, and
+ * local audio (a cue from idle).  DMA must wait for both the lead and the first
+ * programme period: codec verify and unmute ioctls can outlast the lead alone.
+ * The DAC mute is released before that first programme write, and
  * the loop then spends about 35 ms (visualizer, FIFO tick) before it can queue
  * a cue's sub-period remainder.  A cue of one period plus a short tail lost
  * its last ~15 ms because that remainder reached a ring that had already run
@@ -187,8 +188,9 @@ static void sendspin_service(struct sendspin_state *sp)
  * DATA round trip into socket latency instead of a period.  pcm_writei()
  * then finds room and does not block; the PCM still paces the loop.
  * Called between staging and the write: a DATA serviced here only queues
- * for the next period, and a generation change here is fenced by the
- * sink's stale-generation commit rejection.
+ * for the next period, and when the generation ends here the sink rejects
+ * the staged period's commit as stale, so it cannot advance a successor.
+ * sendspin_account_range() accepts that rejection; the PCM keeps running.
  *
  * Only with a timing model: that is what established that the PCM's
  * hardware pointer is trustworthy.  Without one -- or with no peer, or a
@@ -510,10 +512,18 @@ static int sendspin_account_range(struct sendspin_state *sp,
 
     /* Commit exactly the real source frames the hardware accepted; the queue
      * head advances so those frames are never rendered a second time. */
-    if (source_accepted > 0u &&
-        le_audio_sink_commit(sp->sink, sp->epoch, sp->generation,
-                             source_accepted) != LE_AUDIO_SINK_OK)
-        return -1;
+    if (source_accepted > 0u) {
+        status = le_audio_sink_commit(sp->sink, sp->epoch, sp->generation,
+                                      source_accepted);
+        /* The generation can end while this period waits for ring space: by
+         * a CANCEL (every seek sends one), a successor OPEN or the peer
+         * hanging up.  The sink has then emptied its queue: nothing is left
+         * to consume, and the PCM did take the period.  Failing here would
+         * close the output, only to reopen it within the hold. */
+        if (status != LE_AUDIO_SINK_OK &&
+            status != LE_AUDIO_SINK_ERR_STALE_GENERATION)
+            return -1;
+    }
     return 0;
 }
 
@@ -3690,6 +3700,7 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 #endif
 		uint64_t start_began_ns = 0;
 		int ready;
+		int lead_wanted;
 		int poll_timeout = 20; /* service resets even when all buses are idle */
 
 #ifdef LIBREECHO_TARGET_LIDAR
@@ -3759,6 +3770,16 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		start_began_ns = le_ad_now_ns();
 		g_output_start_due_ns = start_began_ns + g_output_start_est_ns;
 		airplay_delay_publish(NULL, sources);
+		/* Do not start a local stream on the short silent lead alone.
+		 * Mixer verification/unmute can take longer than its 21 ms and
+		 * underrun before the first speech write (PCM_NORESTART returns
+		 * EPIPE, possibly with an empty TinyALSA error string).  Keep ALSA
+		 * PREPARED until both writes are queued.  3072 frames fit both the
+		 * S32 SRAM ring and the S16 fallback.  Network timing paths retain
+		 * their original first-write start and have no silent lead. */
+		lead_wanted = cue_lead_wanted(sources, root);
+		config.start_threshold = lead_wanted
+			? OUTPUT_CUE_LEAD_FRAMES + PERIOD_SIZE : 1U;
 #ifdef LIBREECHO_TARGET_LIDAR
 		if (!pcm) {
 			if (arm_output_controls(card) < 0) {
@@ -3869,9 +3890,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 				int started = 0;
 				int unmuted = 0;
 
-				if (cue_lead_wanted(sources, root)) {
-					/* Silence runs the DMA while the codec is verified
-					 * and the DAC unmuted; the cue follows, whole. */
+				if (lead_wanted) {
+					/* Prime without draining while the codec is verified
+					 * and the DAC unmuted; the cue starts DMA, whole. */
 					lead_used = 1;
 					if (pcm_writei(pcm, output_lead_silence,
 						       OUTPUT_CUE_LEAD_FRAMES) !=
