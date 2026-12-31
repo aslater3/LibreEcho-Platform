@@ -4,6 +4,22 @@ Status: **Passive RX tested, no bytes observed; active transport unverified**.
 `rx.c --listen` opens UART2 read-only and temporarily sets its termios.
 The Lidar bridge tests use loopback and emulated serial devices only.
 
+## Stock default-state interpretation (offline only)
+
+Run `python3 -B verify_rfkill.py /private/stock-boot_b.img` with Unicorn 2.1.4.
+The pinned PRQ DT uses `shutdown-gpios` with flags zero for both lines. From
+successful `default-state` read through pre-registration, the stock driver
+records software block 0 for SWCLK and 1 for RESET. The separate set-block
+callback inverts the block bit before the descriptor setter. With those bits
+and non-inverted descriptors, the raw requests would be HIGH for SWCLK and
+LOW for RESET. An inverted-descriptor control must reverse each result.
+
+This does not establish that registration applies those defaults, the actual
+line levels during a reset, or the subsequent userspace policy. In particular,
+the sampled high GPIO1 is consistent with this callback, not evidence of a
+wrong strap. Do not force GPIO1 low to satisfy the legacy hold check. Neither
+this model nor the sampled high GPIO13 authorizes driving either line.
+
 ## Read-only radio pad preflight
 
 `radio_preflight.c` checks the PRQ kernel pad snapshot and GPIO v2 line
