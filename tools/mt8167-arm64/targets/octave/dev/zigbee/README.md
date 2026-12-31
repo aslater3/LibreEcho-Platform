@@ -20,6 +20,21 @@ the sampled high GPIO1 is consistent with this callback, not evidence of a
 wrong strap. Do not force GPIO1 low to satisfy the legacy hold check. Neither
 this model nor the sampled high GPIO13 authorizes driving either line.
 
+### Reset state writes versus block defaults
+
+The PRQ stock `state` attribute is not the DT `default-state` field. After
+successful parsing, the store handler (Image 0x747880) turns 0 into blocked
+and 1 into unblocked. Replaying those values through the core (0x747468)
+and actual driver callback gives raw requests 0 then 1 on the non-inverted
+RESET descriptor. The verifier also models an inverted descriptor, rejects
+state 2 and checks the early-return path for flags mask 6 at rfkill+0x118:
+the store can report both bytes consumed without invoking the GPIO setter.
+
+This models an already registered reset device, not index assignment. The
+private stock init argument `-R /sys/class/rfkill/rfkill1/state` does not
+prove the identity behind that index. The userspace delay is a request, not
+measured pulse width. Do not translate this replay into a live reset.
+
 ## Read-only radio pad preflight
 
 `radio_preflight.c` checks the PRQ kernel pad snapshot and GPIO v2 line
