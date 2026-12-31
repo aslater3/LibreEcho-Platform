@@ -17,6 +17,8 @@
 #include <errno.h>
 struct stream {
     unsigned n,escape,bad,started,ash,hdlc[4],bytes,boot,keepalive;
+    uint32_t version;
+    unsigned conflict;
     uint8_t data[2048];
 };
 static void frame(struct stream *s)
@@ -38,7 +40,14 @@ static void frame(struct stream *s)
         /* Stock mux callback, canonical encodings only. Require room for
          * both trailing fields; never return the radio's random value. */
         if(iid==2 && s->n>=3+16+2 && p[1]==6 && p[2]==0x72 &&
-           p[5]!=4 && p[10]==0) s->boot++;
+           p[5]!=4 && p[10]==0) {
+            /* Final word before the two FCS bytes, not a fixed offset. */
+            const uint8_t *v=p+s->n-6;
+            uint32_t ver=v[0]|((uint32_t)v[1]<<8)|((uint32_t)v[2]<<16)|((uint32_t)v[3]<<24);
+            if(s->boot && s->version!=ver) s->conflict=1;
+            s->version=ver;
+            s->boot++;
+        }
         if(iid==3 && s->n>=5 && p[1]==0x81 && p[2]==0x78) s->keepalive++;
     }
 }
@@ -145,7 +154,8 @@ int main(int argc,char **argv)
     int dsr=flow || !strcmp(argv[1],"--listen-dsr");
     int live=dsr || !strcmp(argv[1],"--listen");
     int events=!strcmp(argv[1],"--replay-events");
-    if(!live && !events && strcmp(argv[1],"--replay")) return 2;
+    int identity=!strcmp(argv[1],"--replay-version");
+    if(!live && !events && !identity && strcmp(argv[1],"--replay")) return 2;
     int fd=0,rc=0;
     struct termios orig;
     if(live) {
@@ -188,6 +198,13 @@ int main(int argc,char **argv)
     if(live && tcsetattr(fd,TCSANOW,&orig)) rc=9;
     close(fd);
     if(rc) return rc;
+    if(identity) {
+        printf("{\"boot_candidates\":%u,\"conflict\":%s,\"version_candidate\":",
+               mux.boot,mux.conflict?"true":"false");
+        if(!mux.boot || mux.conflict) puts("null}");
+        else printf("%u}\n",(unsigned)mux.version);
+        return 0;
+    }
     if(events) {
         printf("{\"boot_candidates\":%u,\"keepalive_candidates\":%u}\n",
                mux.boot,mux.keepalive);

@@ -12,7 +12,7 @@ from unicorn.arm_const import (UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC,
 PIN = '0ccd96423bdc21f8d5b4f32124e5b7519147942a153546a506602557c69fc6df'
 
 
-def run(blob, wire=None):
+def run(blob, wire=None, version=False):
     if hashlib.sha256(blob).hexdigest() != PIN:
         raise ValueError('unrecognized zb_mux')
     cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
@@ -28,7 +28,7 @@ def run(blob, wire=None):
 
     def hook(u, pc, size, _):
         if pc == 0x2932:
-            events.append('boot')
+            events.append(u.reg_read(UC_ARM_REG_R0) if version else 'boot')
             return
         if pc == 0x4d84:  # log sink
             result = 0
@@ -80,6 +80,16 @@ if __name__ == '__main__':
         out = subprocess.check_output(sys.argv[2:] + ['--replay-events'], input=wire, timeout=5)
         assert json.loads(out) == dict(boot_candidates=boot, keepalive_candidates=keepalive)
 
+    # The mocked boot logger receives the last little-endian word, not
+    # the nearby random field. Vary message length and escape positions.
+    for size in (19,20,21,32,40,52):
+        for ver in (0,0x12345678,0x7e7d1311,0xff1af800,0xffffffff):
+            sample = body[:11] + bytes(range(size-15)) + ver.to_bytes(4,'little')
+            wire = encode(sample)
+            assert run(blob,wire,version=True)==([ver],0)
+            report = subprocess.check_output(sys.argv[2:]+['--replay-version'], input=wire, timeout=5)
+            assert json.loads(report)==dict(boot_candidates=1, conflict=False, version_candidate=ver)
+    print('PASS PRQ version word vs stock: six lengths, five values including escapes')
     compare(encode(body), boot=1)
     for pos, val in [(0, 0x80), (1, 5), (2, 0x71), (5, 4), (10, 1)]:
         test = bytearray(body)

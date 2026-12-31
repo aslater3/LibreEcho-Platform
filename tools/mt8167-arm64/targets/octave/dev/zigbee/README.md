@@ -43,6 +43,12 @@ parser. `--replay-events` reads stdin only. It counts candidate IID2 boot
 indications (command 6, property 0x72, byte 5 != 4, byte 10 == 0) and IID3
 0x3c01 responses, not 0x3c00 requests. It requires canonical encodings and
 at least 16 bytes after the boot property; it does not emit payloads.
+`--replay-version` reads stdin only and reports the candidate unsigned
+little-endian word from the final four bytes before FCS, matching the stock
+boot logger argument. Missing candidates or inconsistent words yield null;
+conflicts remain latched within the replay window. A candidate is not proof
+of identity, and the adjacent random field is never reported. The existing
+2.5 s / 64 KiB limits apply; agreement is only within the processed prefix.
 The ordinary replay and listening JSON are unchanged. These tests establish
 recognition, not the first packet on the wire, electrical polarity, radio
 firmware version or network readiness. Never commit the vendor executable.

@@ -46,3 +46,20 @@ events(event_frame(bytes([0xb0, 0x80, 0x78])), 0, 0)
 events(b'x'*65536 + reply, 0, 0)
 print('PASS offline event counters: mixed stream, minimum length, partial frame, request vs response, cap')
 print('PASS RX replay: ASH, two IIDs, truncation, overflow recovery and byte cap')
+
+
+def version_report(data,count,value,conflict=False):
+    output = subprocess.check_output(sys.argv[1:]+['--replay-version'],input=data,timeout=5)
+    assert json.loads(output)==dict(boot_candidates=count,conflict=conflict,version_candidate=value)
+
+
+a = event_frame(boot)
+b = event_frame(boot[:-4]+bytes.fromhex('787d7e80'))
+version_report(a+a,2,0)
+version_report(b,1,0x807e7d78)
+version_report(a+b+a,3,None,True)
+version_report(event_frame(boot[:-1])+reply,0,None)
+version_report(b[:-1],0,None)
+version_report(b[:4]+bytes([b[4]^1])+b[5:],0,None)
+version_report(event_frame(bytes([0x80])+boot[1:]),0,None)
+print('PASS version replay: repeats, conflict latch, short, truncated, corrupt and foreign IID')
