@@ -48,9 +48,10 @@ for name in ('init','root/sbin/octave-ui','root/sbin/octave-watch','kernel.sh','
     s=s.replace('v13','v14').replace('V13','V14')
     if name=='kernel.sh':
         s=s.replace('-d SERIAL_8250_MT6577','-e SERIAL_8250_MT6577 -d SERIAL_8250_CONSOLE -e SND_SOC_TLV320ADCX140')
-        s=s.replace('-d BT -d BT_MTKSDIO','-e BT -e BT_MTKSDIO -d BT_HCIBTUSB -d BT_HCIUART -d BT_DEBUGFS -d BT_RFCOMM -d BT_BNEP -d BT_HIDP')
+        # PRQ: isolate fn2 probe (0xfc7a timeout coincided with WLAN scan stalls).
+        s=s.replace('-d BT -d BT_MTKSDIO','-e BT -d BT_MTKSDIO -d BT_HCIBTUSB -d BT_HCIUART -d BT_DEBUGFS -d BT_RFCOMM -d BT_BNEP -d BT_HIDP')
     if name=='verify.py':
-        s=s.replace("for n in 'BT SND_DUMMY", "for n in 'BT BT_MTKSDIO LEDS_LP50XX SENSORS_TSL2540 SERIAL_8250_MT6577'.split():assert 'CONFIG_'+n+'=y' in c,n\nfor n in 'SND_DUMMY")
+        s=s.replace("for n in 'BT SND_DUMMY", "assert '# CONFIG_BT_MTKSDIO is not set' in c\nfor n in 'BT LEDS_LP50XX SENSORS_TSL2540 SERIAL_8250_MT6577'.split():assert 'CONFIG_'+n+'=y' in c,n\nfor n in 'SND_DUMMY")
     if name=='octave.dts':
         s+='\n#include "ring.dtsi"\n#include "radio-rx.dtsi"\n'
     p.write_text(s)
