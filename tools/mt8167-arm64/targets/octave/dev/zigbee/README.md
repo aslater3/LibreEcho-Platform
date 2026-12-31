@@ -4,6 +4,22 @@ Status: **Passive RX tested, no bytes observed; active transport unverified**.
 `rx.c --listen` opens UART2 read-only and temporarily sets its termios.
 The Lidar bridge tests use loopback and emulated serial devices only.
 
+## Read-only radio pad preflight
+
+`radio_preflight.c` checks the PRQ kernel pad snapshot and GPIO v2 line
+metadata without requesting lines or opening a UART. Exit 2 means incomplete
+or invalid evidence, 1 means hold, 0 means a matching snapshot only. No
+result authorizes reset. `used=0` does not imply a free mux or an undriven
+external line. Test with `cc check_preflight.c -Wl,--wrap=ioctl -o check-pads`
+and run `./check-pads` with assertions enabled in a disposable build directory.
+
+On the flow-control build the SoC sampled both GPIO1 and GPIO13 high as
+inputs with low output latches. The conservative GPIO1-low prerequisite
+therefore failed. Stock SWCLK default-state 0 is logical metadata, not a
+measurement of the trigger level or proof of its active polarity. Establish
+normal startup strap behavior before considering a reset. Never infer that a
+low latch drives an input low.
+
 ## Radio startup evidence (offline)
 
 The stock PRQ `zb_mux` calls its reset helper at 0x2daa after configuring
