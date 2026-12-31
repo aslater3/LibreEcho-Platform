@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 U="${OCTAVE_UI:?set OCTAVE_UI}"
-[ "$(git -C "$U" rev-parse HEAD)" = 0c26c5a5d04a547cdd896e3a0a95767687c4ac53 ]
+[ "$(git -C "$U" rev-parse HEAD)" = 12bb440acc94430ec136c96987c474bfd336c09e ]
 [ "$(cat "$U/VERSION")" = 0.15.0 ]
 git -C "$U" diff --exit-code HEAD -- src config
 Z="${ZIG:-zig}"
