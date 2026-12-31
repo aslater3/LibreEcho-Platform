@@ -1,0 +1,11 @@
+/root/
+/discovery/target/
+/ntc.h
+/identity.h
+/out/
+*.img
+*.dtb
+*.cpio
+*.xz
+*.log
+__pycache__/

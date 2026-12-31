@@ -1,0 +1,8 @@
+#!/bin/sh
+umask 077
+name=$1;shift
+while :; do
+ "$@" >"/run/watch-$name.log" 2>&1
+ echo "OCTAVE-V13 $name exited rc=$?" >/dev/kmsg
+ sleep 5
+done

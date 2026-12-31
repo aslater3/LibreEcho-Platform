@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+B=/bin/busybox
+[ "$interface" = wlan0 ] || exit 1
+case "$1" in
+bound|renew)
+ $B ifconfig wlan0 "$ip" netmask "$subnet" up
+ $B ip route replace default via "${router%% *}" dev wlan0
+ for ns in ${dns:-}; do case $ns in *[!0-9.]*) continue;; esac; echo "nameserver $ns"; done > /etc/resolv.conf
+ # Start only one renewal owner at half the lease. A subsequent bind replaces its deadline.
+ case "${lease:-}" in ''|*[!0-9]*) exit 1;; esac
+ [ "$lease" -ge 10 ] && [ "$lease" -le 2147483647 ] || exit 1
+ stamp=$($B cat /proc/sys/kernel/random/uuid)
+ echo "$stamp" >/run/wifi7/lease.generation
+ ( $B sleep "$((lease/2))"; [ "$(cat /run/wifi7/lease.generation)" = "$stamp" ] || exit 0
+   [ "$(cat /sys/class/net/wlan0/carrier)" = 1 ] || exit 0
+   /bin/udhcpc -i wlan0 -n -q -s /etc/udhcpc.script
+ ) </dev/null >/run/dhcp-renew.log 2>&1 &
+ ;;
+deconfig) : >/run/wifi7/lease.generation; $B ip -4 addr flush dev wlan0;;
+esac

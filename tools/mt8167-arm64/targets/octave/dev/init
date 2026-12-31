@@ -1,0 +1,54 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/system/bin HOME=/tmp TMPDIR=/tmp
+B=/bin/busybox
+hold(){ echo "OCTAVE: $*" >/dev/kmsg; while :; do $B sleep 60; done; }
+$B mount -t devtmpfs devtmpfs /dev || hold dev
+exec </dev/null >/dev/kmsg 2>&1
+echo OCTAVE-USB-v13
+$B mkdir -p /dev/pts /dev/socket /dev/usb-ffs/adb
+$B mount -t proc proc /proc || hold proc
+$B mount -t sysfs sysfs /sys || hold sys
+(
+ for n in 1 2 3 4 5 6 7 8; do
+  if [ -b /dev/mmcblk0 ]; then
+   ro=$($B cat /sys/block/mmcblk0/ro)
+   echo "OCTAVE-MMC ro=$ro sectors=$($B cat /sys/block/mmcblk0/size)"
+   if [ "$ro" = 1 ]; then $B dd if=/dev/mmcblk0 bs=512 count=1 | $B sha256sum; fi
+   break
+  fi
+  $B sleep 1
+ done
+) &
+$B mount -t devpts devpts /dev/pts || hold pts
+$B mount -t configfs configfs /sys/kernel/config || hold configfs
+G=/sys/kernel/config/usb_gadget/octave
+$B mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ffs.adb || hold gadget
+echo 0x18d1 >$G/idVendor
+echo 0xd001 >$G/idProduct
+echo OCTAVEUSB01 >$G/strings/0x409/serialnumber
+echo LibreEcho >$G/strings/0x409/manufacturer
+echo OCTAVE-USB-v13 >$G/strings/0x409/product
+echo ADB >$G/configs/c.1/strings/0x409/configuration
+$B ln -s $G/functions/ffs.adb $G/configs/c.1/ffs.adb || hold link
+$B mount -t functionfs -o uid=2000,gid=2000,no_disconnect=1 adb /dev/usb-ffs/adb || hold ffs
+/sbin/adbd --device_banner=device </dev/null >/tmp/adbd.log 2>&1 &
+pid=$!
+# Never hold USB registration on a userspace dependency.
+(
+ for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  [ -e /dev/usb-ffs/adb/ep2 ] && break
+  $B sleep 1
+ done
+ /bin/sh /sbin/octave-ui
+) </dev/null >/dev/kmsg 2>&1 &
+i=0
+while [ "$i" -lt 25 ]; do
+ set -- /sys/class/udc/*
+ if [ "$#" = 1 ] && [ -d "$1" ] && [ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ]; then
+  echo "${1##*/}" >$G/UDC || hold bind
+  echo OCTAVE-USB-bound
+  wait "$pid"; hold adbd-exited
+ fi
+ $B sleep 1; i=$((i+1))
+done
+hold usb-timeout

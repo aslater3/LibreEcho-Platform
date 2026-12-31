@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+B=/bin/busybox
+umask 077
+cd /run/wifi7
+watch(){ /bin/sh /sbin/octave-watch "$@" </dev/null >/dev/null 2>&1 & }
+while :; do
+ if [ -c /dev/snd/controlC0 ] && [ ! -f attempted ]; then
+  : >attempted
+  $B chown 1001:1001 /dev/snd/controlC0
+  $B chmod 600 /dev/snd/controlC0
+  watch audio /sbin/octave-drop /usr/bin/libreecho-audiod
+ fi
+ if [ -e /sys/class/net/wlan0 ] && [ ! -f wifi-started ]; then
+  if ! $B ip link set wlan0 up; then sleep 2; continue; fi
+  : >wifi-started
+  watch wpa /sbin/wpa_supplicant -i wlan0 -Dnl80211 -c /data/wifi/net.conf
+ fi
+ if [ -S ctrl/wlan0 ] && [ ! -f net-started ]; then
+  : >net-started
+  watch network /usr/bin/libreecho-networkd --foreground --interface wlan0 --wpa-ctrl /run/wifi7/ctrl/wlan0 --socket /run/octave-net/network.sock --recovery-disabled
+  # networkd owns setup and adoption DHCP; avoid a racing second client.
+ fi
+ if [ -S /run/octave-net/network.sock ]; then
+  $B chgrp 1001 /run/octave-net/network.sock && $B chmod 660 /run/octave-net/network.sock || :
+
+ fi
+ $B sleep 1
+done

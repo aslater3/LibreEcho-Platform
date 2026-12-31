@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+umask 077
+B=/bin/busybox
+export PATH=/bin:/sbin:/usr/bin HOME=/data/libreecho TMPDIR=/run/octave-tmp
+$B mkdir -p /data
+for i in $($B seq 1 20); do [ ! -b /dev/mmcblk0p16 ] || break; sleep 1; done
+/sbin/octave-storage || { echo 'OCTAVE-V13 storage refused; USB recovery only' >/dev/kmsg; exit 1; }
+$B mkdir -p /data/libreecho /data/wifi /run/libreecho /run/octave-tmp /run/octave-net /run/wifi7
+for p in /data/libreecho /data/wifi; do [ ! -L "$p" ] && [ -d "$p" ] || exit 1; done
+$B chmod 755 /run /run/octave-net
+$B chmod 700 /data/wifi
+$B chown 1001:1001 /data/libreecho /run/libreecho /run/octave-tmp
+/sbin/octave-drop $B mkdir -p /data/libreecho/config /data/libreecho/secrets /data/libreecho/log
+$B ip link set lo up
+[ -x /bin/udhcpc ] && [ -x /etc/udhcpc.script ] || exit 1
+$B ln -s /run/octave-net/network.sock /run/libreecho/network.sock
+if [ ! -e /data/wifi/net.conf ]; then
+ printf 'ctrl_interface=/run/wifi7/ctrl\nupdate_config=1\n' > /data/wifi/net.conf
+fi
+[ -f /data/wifi/net.conf ] && [ ! -L /data/wifi/net.conf ] || exit 1
+$B chmod 600 /data/wifi/net.conf
+if $B grep -q 'network={' /data/wifi/net.conf && [ ! -s /data/libreecho/secrets/users.json ]; then echo 'OCTAVE-V13 account missing: USB recovery only' >/dev/kmsg; exit 1; fi
+if [ "$(cat /proc/sys/kernel/hostname)" = '(none)' ] || [ "$(cat /proc/sys/kernel/hostname)" = localhost ]; then
+ $B hostname libreecho-octave || :
+fi
+/bin/sh /sbin/octave-extra </dev/null >/run/octave-extra.log 2>&1 &
+/bin/sh /sbin/octave-services </dev/null >/run/octave-services.log 2>&1 &
+cd /data/libreecho
+start(){ /bin/sh /sbin/octave-watch "$1" /sbin/octave-drop /usr/bin/libreecho-"$@" </dev/null >"/run/$1.log" 2>&1 & }
+start logd --foreground --log-dir /data/libreecho/log --sock /run/libreecho/log.sock
+start timerd --foreground --state /data/libreecho/config/timers.json --socket /run/libreecho/timer.sock
+for i in $($B seq 1 8); do [ ! -S /run/libreecho/network.sock ] || break; sleep 1; done
+start web --backend linux --listen 0.0.0.0:8080 --web-root /usr/local/share/libreecho/web --users-file /data/libreecho/secrets/users.json --config /data/libreecho/config/runtime.json
+n=0
+while [ $n -lt 25 ]; do
+ if $B wget -q -O /run/setup-check http://127.0.0.1:8080/initial-setup.html && $B cmp /run/setup-check /usr/local/share/libreecho/web/initial-setup.html && $B wget -q -O /dev/null http://127.0.0.1:8080/api/v1/config && [ -S /run/libreecho/log.sock ] && [ -S /run/libreecho/timer.sock ] && [ -s /run/octave-time/time.status ]; then
+  $B sync
+  echo 'OCTAVE-V13 setup HTML byte-match + config HTTP + timer/log sockets OK' >/dev/kmsg;exit 0
+ fi
+ n=$((n+1));$B sleep 1
+done
+echo 'OCTAVE-V13 service health failed' >/dev/kmsg;exit 1

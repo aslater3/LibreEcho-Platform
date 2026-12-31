@@ -1,0 +1,34 @@
+#!/bin/sh
+# Read only by default. A single dim white pulse requires an idle ring.
+set -eu
+base=/sys/class/leds
+case ${1:-inspect} in inspect|pulse) ;; *) exit 64;; esac
+[ "$#" -le 1 ] || exit 64
+case "$(uname -r)" in
+    6.18.65-octave-usb-v14|6.18.65-octave-usb-v14-id) ;;
+    *) exit 1 ;;
+esac
+for i in $(/bin/busybox seq 0 23); do
+    d=$base/$(printf 'octave-ring-%02d' "$i")
+    [ "$(cat "$d/multi_index")" = 'green red blue' ] || exit 2
+    [ "$(cat "$d/brightness")" = 0 ] || exit 3
+    [ ! -e "$d/trigger" ] || /bin/busybox grep -Fq '[none]' "$d/trigger" || exit 4
+done
+echo '24 GRB modules idle'
+[ "${1:-inspect}" = pulse ] || exit 0
+d=$base/octave-ring-00
+saved=$(cat "$d/multi_intensity")
+restore() {
+    echo 0 >"$d/brightness" || return 1
+    echo "$saved" >"$d/multi_intensity" || return 1
+    [ "$(cat "$d/brightness")" = 0 ] && [ "$(cat "$d/multi_intensity")" = "$saved" ]
+}
+trap 'restore || exit 5' EXIT
+trap 'exit 6' INT HUP TERM
+echo '32 32 32' >"$d/multi_intensity"
+echo 8 >"$d/brightness"
+[ "$(cat "$d/brightness")" = 8 ]
+/bin/busybox sleep 1
+restore
+trap - EXIT
+echo 'pulse request restored; visual confirmation required'
