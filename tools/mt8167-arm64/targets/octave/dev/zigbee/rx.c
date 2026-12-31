@@ -33,10 +33,10 @@ static void frame(struct stream *s)
     if(s->started && h==0xf0b8 && s->n>=4 && (s->data[0]>>6)==2)
         s->hdlc[(s->data[0]>>4)&3]++;
 }
-static void feed(struct stream *s,uint8_t c)
+static void feed(struct stream *s,uint8_t c,int ash)
 {
     s->bytes++;
-    if(c==0x7e || c==0x1a) {
+    if(c==0x7e || (ash && c==0x1a)) {
         if(c==0x7e) frame(s);
         s->started=c==0x7e; s->n=s->bad=s->escape=0;
     } else if(s->n>=sizeof(s->data)) s->bad=1;
@@ -54,17 +54,18 @@ int main(int argc,char **argv)
 {
     struct rlimit none={0,0};
     if(setrlimit(RLIMIT_CORE,&none)||argc!=2) return 2;
-    struct stream s={0};
+    struct stream s={0},mux={0};
     if(!strcmp(argv[1],"--selftest")) {
         /* ASH RST (C0 38 BC); discard partial and oversize frames. */
         uint8_t sample[]={0x1a,0xc0,0x38,0xbc,0x7e,0xc0,0x38,0xbd,0x7e};
-        for(unsigned i=0;i<sizeof(sample);i++) feed(&s,sample[i]);
-        for(int i=0;i<2100;i++) feed(&s,0);
-        feed(&s,0x7e);
+        for(unsigned i=0;i<sizeof(sample);i++) feed(&s,sample[i],1);
+        for(int i=0;i<2100;i++) feed(&s,0,1);
+        feed(&s,0x7e,1);
         if(s.ash!=1) return 1;
         puts("PASS ASH framing");return 0;
     }
-    int live=!strcmp(argv[1],"--listen");
+    int dsr=!strcmp(argv[1],"--listen-dsr");
+    int live=dsr || !strcmp(argv[1],"--listen");
     if(!live && strcmp(argv[1],"--replay")) return 2;
     int fd=0,rc=0;
     struct termios orig;
@@ -79,7 +80,12 @@ int main(int argc,char **argv)
         struct termios t=orig;
         cfmakeraw(&t);t.c_cflag&=~(CRTSCTS|CSTOPB|HUPCL);t.c_cflag|=CLOCAL|CREAD;
         t.c_iflag&=~(IXON|IXOFF|IXANY);
-        if(cfsetspeed(&t,B115200)||tcsetattr(fd,TCSANOW,&t)) return 6;
+        speed_t speed=dsr?B921600:B115200;
+        if(cfsetspeed(&t,speed)||tcsetattr(fd,TCSANOW,&t)) return 6;
+        if(tcgetattr(fd,&t)||cfgetospeed(&t)!=speed||cfgetispeed(&t)!=speed) {
+            if(tcsetattr(fd,TCSANOW,&orig)) return 9;
+            return 6;
+        }
     }
     const long long end=ms()+2500;
     while(s.bytes<65536) {
@@ -92,12 +98,15 @@ int main(int argc,char **argv)
         ssize_t n=read(fd,b,limit<sizeof(b)?limit:sizeof(b));
         if(n<0 && errno==EAGAIN) continue;
         if(n<=0){if(live||n<0)rc=8;break;}
-        for(ssize_t i=0;i<n;i++) feed(&s,b[i]);
+        for(ssize_t i=0;i<n;i++) {
+            feed(&s,b[i],1);
+            feed(&mux,b[i],0); /* 0x1a cancels ASH, not Spinel HDLC. */
+        }
     }
     if(live && tcsetattr(fd,TCSANOW,&orig)) rc=9;
     close(fd);
     if(rc) return rc;
     printf("{\"bytes\":%u,\"ash_crc\":%u,\"hdlc_iid\":[%u,%u,%u,%u]}\n",
-        s.bytes,s.ash,s.hdlc[0],s.hdlc[1],s.hdlc[2],s.hdlc[3]);
+        s.bytes,s.ash,mux.hdlc[0],mux.hdlc[1],mux.hdlc[2],mux.hdlc[3]);
     return 0;
 }

@@ -1,5 +1,5 @@
 """Replay-only regression; never invoke --listen."""
-from test_mux import Mux
+from test_mux import Mux, fcs
 from test_tap import version
 import json
 import subprocess
@@ -17,6 +17,10 @@ def run(data):
 
 
 empty=[0,0,0,0]
+body=bytes([0xa1,6,0x1a,0x11,0x13,0xf8])
+wire=b'~'+b''.join(bytes([0x7d,b^32]) if b in (0x7d,0x7e,0x11,0x13,0xf8) else bytes([b])
+                  for b in body+fcs(body).to_bytes(2,'little'))+b'~'
+assert run(wire)==(0,[0,0,1,0])
 frame=Mux().frame
 assert run(b'')==(0,empty)
 assert run(version(7)+version(14))==(2,empty)
