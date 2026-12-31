@@ -22,3 +22,11 @@ The self-test creates measurement signals only in memory, checks relative
 response, mono invariance, stereo steering, LFE and surround isolation,
 height steering, period continuity, output limits, sixth-slot silence, and
 latched rejection of unhealthy and malformed inputs. It prints metrics only.
+
+`stream.h` accepts fragmented interleaved S16_LE in the same channel order.
+Each call accepts at most 384 frames worth of bytes. Consume only `out.frames`;
+an incomplete frame stays pending until the next call. Signal end on the final
+chunk. A partial final frame rejects that whole block. End, discontinuity
+or a fault requires fresh initialization. No filter tail is synthesized.
+`stream_test.c` compares every split offset against a frame-aligned float
+reference, in memory only. Keep assertions enabled (`-UNDEBUG` for Zig).
