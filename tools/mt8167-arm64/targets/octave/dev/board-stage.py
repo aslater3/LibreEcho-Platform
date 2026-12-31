@@ -13,7 +13,7 @@ if not __debug__:
 base, dest = map(lambda x: Path(x).resolve(), sys.argv[1:])
 linux = Path(os.environ['OCTAVE_LINUX']).resolve()
 source = Path(__file__).resolve().parent
-pin = '818db4192592602ea71aabdc48c1e9e2966e8505'
+pin = '7bde53012c47c0e80605359f66a1ac141d6d1bf9'
 assert all(not (p/'.git').exists() for p in [dest, *dest.parents])
 assert base not in dest.parents and not dest.exists()
 assert hashlib.sha256((base/'octave-usb-v13.img').read_bytes()).hexdigest() == '2cb3a844b2241e2efd31ae0b233100c53551a555b4ad23132caf609ea3300026'
@@ -29,7 +29,7 @@ board = Path('src/libreecho/targets/octave/prq-dev')
 for patch in ('prq.patch','ring.patch'):
     sp.run(['git','apply',(board/patch).resolve()],cwd='src',check=True,timeout=15)
 shutil.copyfile(board/'octave-cs42526.c','src/sound/drivers/octave-cs42526.c')
-for f in ('audio.dtsi','ring.dtsi','octave.dts'):
+for f in ('audio.dtsi','ring.dtsi','radio-rx.dtsi','octave.dts'):
     shutil.copyfile(board/f,f)
 for f in ('wifi.dtsi','octave-keys.dtsi'):
     shutil.copyfile(board.parent/f,f)
@@ -47,15 +47,17 @@ for name in ('init','root/sbin/octave-ui','root/sbin/octave-watch','kernel.sh','
     assert 'v13' in s.lower()
     s=s.replace('v13','v14').replace('V13','V14')
     if name=='kernel.sh':
-        s=s.replace('-d SERIAL_8250_MT6577','-e SERIAL_8250_MT6577 -e SND_SOC_TLV320ADCX140')
+        s=s.replace('-d SERIAL_8250_MT6577','-e SERIAL_8250_MT6577 -d SERIAL_8250_CONSOLE -e SND_SOC_TLV320ADCX140')
         s=s.replace('-d BT -d BT_MTKSDIO','-e BT -e BT_MTKSDIO -d BT_HCIBTUSB -d BT_HCIUART -d BT_DEBUGFS -d BT_RFCOMM -d BT_BNEP -d BT_HIDP')
     if name=='verify.py':
         s=s.replace("for n in 'BT SND_DUMMY", "for n in 'BT BT_MTKSDIO LEDS_LP50XX SENSORS_TSL2540 SERIAL_8250_MT6577'.split():assert 'CONFIG_'+n+'=y' in c,n\nfor n in 'SND_DUMMY")
     if name=='octave.dts':
-        s+='\n#include "ring.dtsi"\n'
+        s+='\n#include "ring.dtsi"\n#include "radio-rx.dtsi"\n'
     p.write_text(s)
 shutil.copyfile(source/'ring-check','root/sbin/octave-ring')
 sp.run([os.environ.get('ZIG','zig'),'cc','-target','aarch64-linux-musl','-O2','-static','-s','-Wall','-Wextra','-Werror',source/'spatial/selftest.c','-o','root/sbin/octave-dsp-check'],check=True,timeout=60)
-for f in ('octave-ring','octave-dsp-check'):
+for src,name in ((source/'zigbee/rx.c','octave-radio-rx'),(board/'mic/mic_stats.c','octave-mic-stats')):
+    sp.run([os.environ.get('ZIG','zig'),'cc','-target','aarch64-linux-musl','-O2','-static','-s','-Wall','-Wextra','-Werror',src,'-o',Path('root/sbin',name)],check=True,timeout=60)
+for f in ('octave-ring','octave-dsp-check','octave-radio-rx','octave-mic-stats'):
     Path('root/sbin',f).chmod(0o755)
 print('Staged, not built:',dest)
