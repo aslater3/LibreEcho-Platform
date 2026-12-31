@@ -1,0 +1,12 @@
+[package]
+name="octave-discovery"
+version="0.1.0"
+edition="2021"
+[dependencies]
+mdns-sd={version="=0.23.1",default-features=false}
+[profile.release]
+opt-level="z"
+strip=true
+lto=true
+panic="abort"
+codegen-units=1

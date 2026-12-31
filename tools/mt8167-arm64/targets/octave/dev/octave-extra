@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+B=/bin/busybox
+export PATH=/bin:/sbin:/usr/bin
+umask 077
+$B mkdir -p /run/octave-time
+$B chmod 755 /run/octave-time
+$B ln -s /run/octave-time/time.status /run/libreecho/time.status
+$B setsid /bin/sh /sbin/octave-watch timed /bin/sh -c 'umask 022; exec /usr/bin/libreecho-timed --foreground --status /run/octave-time/time.status --epoch-file /run/octave-time/epoch --rtc-device /run/octave-time/disabled --rtc-sysfs-dev /run/octave-time/absent' </dev/null >/dev/null 2>&1 &
+$B setsid /bin/sh /sbin/octave-watch discovery /sbin/octave-drop /usr/bin/octave-discovery </dev/null >/dev/null 2>&1 &
+for i in $($B seq 1 20); do
+ if [ -c /dev/input/event0 ] && [ "$(cat /sys/class/input/event0/device/name)" = gpio-keys ]; then
+  $B chgrp 1001 /dev/input/event0
+  $B chmod 640 /dev/input/event0
+  $B setsid /bin/sh /sbin/octave-watch buttond /sbin/octave-drop /usr/bin/libreecho-buttond --foreground </dev/null >/dev/null 2>&1 &
+  sleep 1
+  exit 0
+ fi
+ sleep 1
+done
+echo 'OCTAVE: no gpio-keys; button service not started' >/dev/kmsg
