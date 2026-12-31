@@ -4,7 +4,10 @@ set -eu
 base=/sys/class/leds
 case ${1:-inspect} in inspect|pulse) ;; *) exit 64;; esac
 [ "$#" -le 1 ] || exit 64
-[ "$(uname -r)" = 6.18.65-octave-usb-v14 ] || exit 1
+case "$(uname -r)" in
+    6.18.65-octave-usb-v14|6.18.65-octave-usb-v14-id) ;;
+    *) exit 1 ;;
+esac
 for i in $(/bin/busybox seq 0 23); do
     d=$base/$(printf 'octave-ring-%02d' "$i")
     [ "$(cat "$d/multi_index")" = 'green red blue' ] || exit 2

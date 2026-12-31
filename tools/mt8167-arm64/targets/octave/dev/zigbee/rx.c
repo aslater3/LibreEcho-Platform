@@ -70,7 +70,8 @@ int main(int argc,char **argv)
     struct termios orig;
     if(live) {
         struct utsname u;char path[512];
-        if(uname(&u)||strcmp(u.release,"6.18.65-octave-usb-v14")||
+        if(uname(&u)||(strcmp(u.release,"6.18.65-octave-usb-v14") &&
+                       strcmp(u.release,"6.18.65-octave-usb-v14-id"))||
            !realpath("/sys/class/tty/ttyS2/device",path)||
            (!strstr(path,"/11007000.serial/") && !strstr(path,"/11007000.uart/"))) return 4;
         fd=open("/dev/ttyS2",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_NOCTTY|O_CLOEXEC);
