@@ -21,7 +21,7 @@ for n in $($B seq 1 30); do
  if [ -S ctrl/wlan0 ] && [ ! -f net-started ]; then
   : >net-started
   /usr/bin/libreecho-networkd --foreground --interface wlan0 --wpa-ctrl /run/wifi7/ctrl/wlan0 --socket /run/octave-net/network.sock --recovery-disabled </dev/null >/run/networkd.log 2>&1 &
-  $B udhcpc -f -i wlan0 -s /sbin/octave-lease -p /run/wifi7/dhcp.pid -t 3 -A 5 </dev/null >/run/dhcp.log 2>&1 &
+  # networkd owns setup and adoption DHCP; avoid a racing second client.
  fi
  if [ -S /run/octave-net/network.sock ]; then
   $B chgrp 1001 /run/octave-net/network.sock

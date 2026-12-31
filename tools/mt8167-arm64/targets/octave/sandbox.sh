@@ -28,8 +28,16 @@ cc=(zig cc -target aarch64-linux-musl -Os -static -s)
 for script in octave-ui octave-services octave-lease; do
  sh -n "$platform/$script"; install -m755 "$platform/$script" root/sbin/
 done
-cp -a "$ui/web" root/usr/local/share/libreecho/
-make -s -C "$ui" -j4 CROSS_COMPILE= BUILD="$PWD/arm" TARGET=octave CC='zig cc -target aarch64-linux-musl' CFLAGS='-Os -ffunction-sections -fdata-sections' LDFLAGS='-static -s -Wl,--gc-sections' CPPFLAGS=-D_DEFAULT_SOURCE SOURCE_COMMIT="$(git -C "$ui" rev-parse HEAD)" SOURCE_DIRTY=true SOURCE_DIGEST="$(sha256sum "$ui/src/backend_linux.c" | cut -d' ' -f1)" "$PWD"/arm/libreecho-{web,networkd,timerd,logd}
+python3 "$ui/ports/octave/test.py"
+mkdir ui-build
+cp -a "$ui"/{src,web,ports,tools,Makefile,VERSION} ui-build/
+python3 "$ui/ports/octave/profile.py" ui-build
+rev=$(git -C "$ui" rev-parse HEAD)
+cp -a ui-build/web root/usr/local/share/libreecho/
+mkdir -p root/bin root/etc
+ln -s /bin/busybox root/bin/udhcpc
+ln -s /sbin/octave-lease root/etc/udhcpc.script
+make -s -C ui-build -j4 CROSS_COMPILE= BUILD="$PWD/arm" TARGET=octave CC='zig cc -target aarch64-linux-musl' CFLAGS='-Os -ffunction-sections -fdata-sections' LDFLAGS='-static -s -Wl,--gc-sections' CPPFLAGS=-D_DEFAULT_SOURCE SOURCE_COMMIT="$rev" SOURCE_DIRTY=true SOURCE_DIGEST="$(sha256sum ui-build/src/{backend_linux.c,api.c} ui-build/ports/octave/setup.h | sha256sum | cut -d' ' -f1)" "$PWD"/arm/libreecho-{web,networkd,timerd,logd}
 "${cc[@]}" -I"$ui/src" -I"$ui/src/adapter" "$ui/ports/octave/audio.c" "$ui/src/adapter/adapter_server.c" "$ui/src/json.c" -o arm/libreecho-audiod
 install -m755 arm/libreecho-* root/usr/bin/
 for bin in root/init root/usr/bin/*; do readelf -h "$bin" | grep AArch64; done
@@ -55,4 +63,5 @@ rc=0
 timeout 15 qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 512M -nodefaults -display none -nic none -serial stdio -no-reboot -kernel "$image" >guest.log 2>&1 || rc=$?
 [[ $rc == 124 ]] && ! grep -Eq 'Kernel panic|BUG:|Oops:' guest.log || { tail -20 guest.log; exit 1; }
 grep -F 'OCTAVE sandbox PASS: ARM64 boot, audio refused absent codec' guest.log
-sha256sum "$image.gz" octave.dtb root/usr/bin/* >component-sha256.txt
+tar -C root -czf octave-v10-userspace.tar.gz usr/bin usr/local/share/libreecho/web sbin
+sha256sum "$image.gz" octave.dtb root/usr/bin/* octave-v10-userspace.tar.gz >component-sha256.txt
