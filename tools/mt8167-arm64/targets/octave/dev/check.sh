@@ -7,6 +7,8 @@ trap 'rm -rf -- "$work"' EXIT
 cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined,address -fno-omit-frame-pointer test.c -o "$work/test"
 "$work/test"
 python3 -B model.py
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined,address -fno-omit-frame-pointer spatial/selftest.c -lm -o "$work/spatial"
+"$work/spatial"
 if [[ -n ${OCTAVE_UI:-} && -n ${OCTAVE_LINUX:-} ]]; then
   python3 -B audio-test.py
 fi
@@ -16,6 +18,8 @@ fi
 if [[ -n ${ZIG:-} && -n ${QEMU_USER:-} ]]; then
   "$ZIG" cc -target aarch64-linux-musl -Os -static -Wall -Wextra -Werror test.c -o "$work/test-arm64"
   "$QEMU_USER" "$work/test-arm64"
+  "$ZIG" cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror spatial/selftest.c -o "$work/spatial-arm64"
+  "$QEMU_USER" "$work/spatial-arm64"
 fi
 if [[ $# -eq 1 ]]; then
   python3 -B virt-test.py "$1"
