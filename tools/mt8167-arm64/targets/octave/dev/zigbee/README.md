@@ -35,6 +35,25 @@ private stock init argument `-R /sys/class/rfkill/rfkill1/state` does not
 prove the identity behind that index. The userspace delay is a request, not
 measured pulse width. Do not translate this replay into a live reset.
 
+## GPIO13 release hazard on the PRQ bias build
+
+Do not pulse reset using a userspace GPIO request. In the reviewed 6.18.65
+build, `linereq_free` stops edge detection and calls `gpiod_free`. The chip
+uses `gpiochip_generic_free`, not a direction change. In `pin_free` the
+pinmux callbacks `gpio_disable_free` and `free` are both absent for
+`mtk_pctrl_common_probe`. Closing the FD therefore does not establish a
+return to input. A process exit during assertion could leave RESET low even
+when GPIO metadata subsequently reports the line as unused. An open-drain
+request or a userspace cleanup handler alone is not a crash recovery plan.
+
+`python3 -B test_reset_release.py /path/to/octave-usb-v14-id.img` checks
+that exact packaged image against its reviewed pinmux table. A recognized
+hazard prints HOLD and exits 1. Unknown images require fresh review; no
+result approves a reset. Before any trial require a bounded release owner
+independent of the listening process, verified direction and input readback,
+and a recovery path on release failure. Keep SWCLK untouched. This is a
+source and binary finding, not an electrical measurement.
+
 ## Read-only radio pad preflight
 
 `radio_preflight.c` checks the PRQ kernel pad snapshot and GPIO v2 line
