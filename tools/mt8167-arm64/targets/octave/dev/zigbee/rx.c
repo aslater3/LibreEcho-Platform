@@ -59,14 +59,65 @@ static long long ms(void)
     if(clock_gettime(CLOCK_MONOTONIC,&t)) exit(3);
     return (long long)t.tv_sec*1000+t.tv_nsec/1000000;
 }
-static int cell(const char *path,unsigned int value)
+#include <dirent.h>
+#define DT "/proc/device-tree/"
+#define GROUP "soc/pinctrl@1000b000/octave-zb-rx/"
+#define UART "soc/serial@11007000/"
+
+static int property(const char *root, const char *key, void *buf, size_t cap)
 {
-    uint8_t data[5];
+    char path[PATH_MAX];
+    int n=snprintf(path,sizeof(path),"%s%s",root,key);
+    if(n<0 || (size_t)n>=sizeof(path)) return -1;
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if(fd<0) return 0;
-    ssize_t n=read(fd,data,sizeof data);
+    if(fd<0) return -1;
+    size_t used=0;
+    while(used<cap) {
+        ssize_t got=read(fd,(char *)buf+used,cap-used);
+        if(got<0) {close(fd);return -1;}
+        if(!got) break;
+        used+=(size_t)got;
+    }
     close(fd);
-    return n==4 && !data[0] && !data[1] && data[2]==(value>>8) && data[3]==(value&255);
+    return (int)used;
+}
+static uint32_t cell(const char *root,const char *key)
+{
+    uint8_t b[5];
+    if(property(root,key,b,sizeof(b))!=4) return 0;
+    return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|(b[2]<<8)|b[3];
+}
+/* DT intent only. Never infer physical levels or reset permission. */
+static int pin_profile(const char *root)
+{
+    char path[PATH_MAX],board[128];
+    static const char prq[]="amzn,octave-prq\0amzn,octave\0mediatek,mt8167";
+    if(property(root,"compatible",board,sizeof(board))!=(int)sizeof(prq) ||
+       memcmp(board,prq,sizeof(prq))) return -1;
+    uint32_t ph=cell(root,GROUP "phandle");
+    if(!ph || ph==UINT32_MAX || ph!=cell(root,UART "pinctrl-0")) return -1;
+    int n=snprintf(path,sizeof(path),"%s%s",root,GROUP);
+    if(n<0 || (size_t)n>=sizeof(path)) return -1;
+    DIR *d=opendir(path);
+    if(!d) return -1;
+    unsigned mask=0;
+    for(;;) {
+        errno=0;
+        struct dirent *e=readdir(d);
+        if(!e) {if(errno) mask=8;break;}
+        const char *k=e->d_name;
+        if(!strcmp(k,".") || !strcmp(k,"..") || !strcmp(k,"name") ||
+           !strcmp(k,"phandle") || !strcmp(k,"linux,phandle")) continue;
+        if(!strcmp(k,"pins-rx")) mask|=1;
+        else if(!strcmp(k,"pins-cts")) mask|=2;
+        else if(!strcmp(k,"pins-rts")) mask|=4;
+        else {mask=8;break;}
+    }
+    if(closedir(d) || cell(root,GROUP "pins-rx/pinmux")!=0x2201) return -1;
+    if(mask==1) return 0;
+    if(mask==7 && cell(root,GROUP "pins-cts/pinmux")==0x501 &&
+       cell(root,GROUP "pins-rts/pinmux")==0x601) return 1;
+    return -1;
 }
 
 int main(int argc,char **argv)
@@ -83,6 +134,13 @@ int main(int argc,char **argv)
         if(s.ash!=1) return 1;
         puts("PASS ASH framing");return 0;
     }
+    if(!strcmp(argv[1],"--check-pins")) {
+        int profile=pin_profile(DT);
+        if(profile<0) return 4;
+        printf("dt_profile=%s uart_opened=0 reset_permitted=0\n",
+               profile ? "rx-cts-rts" : "rx-only");
+        return 0;
+    }
     int flow=!strcmp(argv[1],"--listen-dsr-flow");
     int dsr=flow || !strcmp(argv[1],"--listen-dsr");
     int live=dsr || !strcmp(argv[1],"--listen");
@@ -96,10 +154,7 @@ int main(int argc,char **argv)
                        strcmp(u.release,"6.18.65-octave-usb-v14-id"))||
            !realpath("/sys/class/tty/ttyS2/device",path)||
            (!strstr(path,"/11007000.serial/") && !strstr(path,"/11007000.uart/"))) return 4;
-#define GROUP "/proc/device-tree/soc/pinctrl@1000b000/octave-zb-rx/"
-        if(flow && (!cell(GROUP "pins-rx/pinmux",0x2201) ||
-                    !cell(GROUP "pins-cts/pinmux",0x501) ||
-                    !cell(GROUP "pins-rts/pinmux",0x601))) return 4;
+        if(pin_profile(DT)!=flow) return 4;
         fd=open("/dev/ttyS2",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_NOCTTY|O_CLOEXEC);
         if(fd<0||ioctl(fd,TIOCEXCL)||tcgetattr(fd,&orig)) return 5;
         struct termios t=orig;

@@ -47,7 +47,15 @@ The ordinary replay and listening JSON are unchanged. These tests establish
 recognition, not the first packet on the wire, electrical polarity, radio
 firmware version or network readiness. Never commit the vendor executable.
 
-## Optional flow-control bench test (not in the RX-only image)
+## UART profile check and optional flow-control bench test
+
+`--check-pins` reads the PRQ device tree without opening the serial port.
+It checks the UART default group reference, the exact RX-only or RX/CTS/RTS
+child set and single-cell pinmux assignments. The group name `octave-zb-rx`
+alone is misleading: the PRQ flow image also uses that name. The non-flow
+listeners now reject that profile before UART open. Unknown profiles return 4.
+This is a configuration check, not live pin ownership or permission to run
+flow control; keep separate checks for the reviewed DT, mux and hardware.
 
 The PRQ stock UART2 default group selects RX34, TX35, CTS5 and RTS6,
 all function 1. The stock mux configures 921600 with CRTSCTS on the UART;
