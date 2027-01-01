@@ -1,188 +1,1465 @@
-diff -ruN a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+diff --git a/docs/conventions.md b/docs/conventions.md
+index 2cffa2f64de4630ac4899410398def5e2aceee45..281aa1b158d5d5a8a4856da60458899727946110 100644
+--- a/docs/conventions.md
++++ b/docs/conventions.md
+@@ -39,8 +39,9 @@ checklists in `.claude/skills/` apply these standards to a diff.
+   listener (its one consumer callback is the host-only
+   `SendspinClientConfig::message_trace`), a role thread calls only the
+   data-path callbacks `docs/integration-guide.md` names for it
+-  (`on_audio_output()` on the sync task, `on_image_decode()` on the artwork
+-  decode thread, the visualizer data callbacks on its drain thread), and only
++  (`on_audio_output()` and `on_stream_boundary()` on the sync task,
++  `on_image_decode()` on the artwork decode thread, the visualizer data
++  callbacks on its drain thread), and only
+   the main loop calls the persistence and network providers: everything else a
+   consumer hears it hears from the main loop's drain. A thread that must wait for the main loop to
+   have called a listener waits for a grant the drain publishes (the
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index fac6df694e88964bad242be011e36a182876dca7..d0c7f7a6be6098e37cde8f3243b50df69a9ed4bf 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -320,6 +320,13 @@ struct MyPlayerListener : PlayerRoleListener {
+         return my_audio_output.write(pcm.data(), pcm.size(), timeout_ms);
+     }
+ 
++    // Optional: Called at a seek, from the same background thread as on_audio_output(), between
++    // the last write from before it and the first after it. Drops the audio not yet played and
++    // returns how many frames that was.
++    uint32_t on_stream_boundary(uint32_t token) override {
++        return my_audio_output.drop_queued_frames();
++    }
++
+     // Optional: Called when a new audio stream starts.
+     void on_stream_start() override {
+         my_audio_output.prepare();
+@@ -351,11 +358,13 @@ struct MyPlayerListener : PlayerRoleListener {
+ };
+ ```
+ 
+-Each write carries the format of exactly its bytes: interleaved, little-endian, signed PCM of `format.channels` channels at `format.sample_rate`, `format.bits_per_sample / 8` bytes per sample (24-bit packed in 3 bytes). `bits_per_sample` is the container depth, 8, 16, 24 or 32: a stream of another depth, such as a 20-bit FLAC stream, is reported at the next multiple of 8, its samples in the top bits. A `stream/start` that changes the format of the running stream applies from the first audio received after it, so the writes of the audio buffered before it keep the old format. Play those out before reopening the output in the new format: every frame a write accepted counts as queued until it is reported played, so report a frame your output discards instead of playing as played when it discards it. Configure the output from the writes rather than from `on_stream_start()`, which the main loop can fire for such an update while the old audio is still being written. For display, `PlayerRole::stream_info()` reports on the main loop what the latest `stream/start` announced, its codec included, or `nullopt` while no stream is active.
++Each write carries the format of exactly its bytes: interleaved, little-endian, signed PCM of `format.channels` channels at `format.sample_rate`, `format.bits_per_sample / 8` bytes per sample (24-bit packed in 3 bytes). `bits_per_sample` is the container depth, 8, 16, 24 or 32: a stream of another depth, such as a 20-bit FLAC stream, is reported at the next multiple of 8, its samples in the top bits. A `stream/start` that changes the format of the running stream applies from the first audio received after it, so the writes of the audio buffered before it keep the old format. Play those out before reopening the output in the new format: every frame a write accepted counts as queued until it is reported played, so pass the frames your output discards instead of playing to `notify_audio_dropped()`, except at a seek, where `on_stream_boundary()` returns them. Configure the output from the writes rather than from `on_stream_start()`, which the main loop can fire for such an update while the old audio is still being written. For display, `PlayerRole::stream_info()` reports on the main loop what the latest `stream/start` announced, its codec included, or `nullopt` while no stream is active.
+ 
+ A write is always a whole number of frames (`channels * bits_per_sample / 8` bytes), and so must be what the callback returns: the sync task counts played frames from it, and the next write offers the rest of the same bytes. A long chunk reaches the callback over several writes.
+ 
+-`on_stream_end()` gives the reason the stream ended: `NATURAL` after the server's `stream/end`, `ROLE_REMOVED` when an activation removed the player role or dropped `playback`, `DISCONNECTED` when the connection is gone or `stop()` ran. An end the server sent keeps `NATURAL` when it drops `playback` right behind it, but a role removal or a lost connection that comes before the callback fired replaces the reason. A listener that treats every end alike can override `on_stream_end()` without the parameter instead, which the default implementation calls. From this callback on, do not pass frames of the ended stream to `notify_audio_played()`, also not those your output still plays out: the library's count ended with the stream, so once the next one runs they count as its own and keep it off its time by their length.
++Without `on_stream_boundary()` a seek is heard only once the output has played out what it holds. The frames it returns are the ones that never play, and nothing else reports them: do not pass them to `notify_audio_played()`. Frames the output can no longer take back, such as those in a DMA buffer, still play and are reported as they do. Your audio thread may report during the callback, as long as each frame is either reported or returned. A `stream/clear` with `from_timestamp` does not call it. If the drop leaves your output without audio and it fills the rest of its period up with silence, all that follows plays later by that. The library makes up for it once a report shows it, which can cost a cut in the audio right after the seek. An output that waits for a whole period after a drop avoids it.
++
++`on_stream_end()` gives the reason the stream ended: `NATURAL` after the server's `stream/end`, `ROLE_REMOVED` when an activation removed the player role or dropped `playback`, `DISCONNECTED` when the connection is gone or `stop()` ran. An end the server sent keeps `NATURAL` when it drops `playback` right behind it, but a role removal or a lost connection that comes before the callback fired replaces the reason. A listener that treats every end alike can override `on_stream_end()` without the parameter instead, which the default implementation calls. From this callback on, do not pass frames of the ended stream to `notify_audio_played()` or `notify_audio_dropped()`, also not those your output still plays out or discards: the library's count ended with the stream, so once the next one runs they count as its own and keep it off its time by their length.
+ 
+ ### Audio Playback Feedback
+ 
+@@ -366,6 +375,8 @@ Your audio output must report back when audio frames have been played. This feed
+ player.notify_audio_played(frames_played, current_timestamp_us);
+ ```
+ 
++If your output loses audio it had accepted, for example because it had to be reopened, call `notify_audio_dropped()` with the number of frames that will never play. Do not report them as played: they have no finish time, and the step an invented one makes passes for jitter when it is small, so the audio after it plays off its time for seconds. Frames that are neither reported nor dropped keep the rest of the stream off its time by their length.
++
+ - `frames_played`: Number of audio frames (not bytes) just played
+ - `timestamp`: Client timestamp in microseconds when the audio will finish playing (e.g., from `SendspinClient::now_us()`). Take it from the output's own timing where it has one: the library averages out jitter, but a timestamp that is late on average, such as one read from a position the driver updates only every few milliseconds, makes audio play that much early.
+ 
+@@ -933,7 +944,7 @@ Restarting is `start()` again; start, stop, and start again can be repeated inde
+ 
+ - The transports' own close. The host server joins every accepted connection thread; a WebSocket peer completes its close handshake within about 300 ms, but a raw socket that connected and never completed its upgrade request holds the join for the full 3 s request deadline. The ESP server waits for the httpd task to exit, which polls at 100 ms and first finishes any queued send, which can take up to httpd's send timeout for a peer that has stopped reading.
+ - An open outbound `connect_to()` connection's transport stop, which is synchronous (`esp_websocket_client_stop()` / `ix::WebSocket::stop()`): on ESP up to the websocket task's one-second read poll, and usually at once after the goodbye, since the peer closes on it.
+-- A listener callback already running on a role thread: the join cannot interrupt it. `on_audio_output()` is bounded by its `timeout_ms`; `on_image_decode()` has no bound.
++- A listener callback already running on a role thread: the join cannot interrupt it. `on_audio_output()` is bounded by its `timeout_ms`; `on_stream_boundary()` and `on_image_decode()` have no bound.
+ 
+ `stop()` does not wait for an outbound `connect_to()` attempt whose WebSocket upgrade has not completed, whether it is still pending or was released earlier by `disconnect()` or a replacing `connect_to()`. Stopping one would last up to the transport's connect and handshake timeout: 30 s on host (`SendspinClientConnection::HANDSHAKE_TIMEOUT_SECS`, the nursery's establish window), and on ESP esp_websocket_client's `network_timeout_ms` (10 s, `SendspinClientConnection::NETWORK_TIMEOUT_MS`) for each of the connect's three steps (TCP connect, upgrade request, its response), plus the DNS lookup before them, which lwIP's resolver bounds at 7 s per configured DNS server (3 servers by default, so about 21 s). Such an attempt has no peer to goodbye, so `stop()` closes it without blocking and leaves it to end on its own, the same way a replacing `connect_to()` does. It is freed once its transport has finished: by `loop()` while the client stays stopped, once the attempt fails or opens (one that opens is stopped there, on ESP up to the websocket task's one-second read poll), or by the protocol task of the next `start()`, which also drops it once its connect bound has passed (on ESP still waiting out the rest of a stalled DNS lookup there, off the main loop). This keeps `stop()` safe to call from a shutdown hook on a watchdog-supervised task. The waits left are a reap the protocol task had already begun when `stop()` was called (an earlier attempt dropped at its connect bound), which finishes first, and, after a restart while five or more earlier attempts are all still connecting, the oldest of them, which `stop()` evicts to make room. Destroying the client is the exception: the destructor joins such an attempt's transport, up to the bounds above.
+ 
+@@ -943,7 +954,7 @@ Listener callbacks fire from inside `stop()`, after every role and the group sta
+ 
+ `on_request_high_performance()` and `on_release_high_performance()` fire from the main loop with no internal lock held, and their bodies should only toggle the platform networking mode rather than calling back into the client or a role. A time burst waits for the request to have been delivered before it sends its first time message, so a main loop that stalls delays the next clock measurement rather than measuring it in power-save mode. On a new connection that also delays the first `client/state`, which the server waits for before it starts a stream. A release is never delayed that way.
+ 
+-Destroying a running client performs the transport half of `stop()` (goodbye, close, join) and dispatches no role teardown or clear callback; the only listener call is `on_release_high_performance()`, once for each hold the main loop granted and has not released. A request the main loop never delivered is dropped unheard, so the listener never sees a release without its request. Role-thread callbacks (`on_audio_output()`, `on_image_decode()`, visualizer deliveries) can still run until the destructor joins their role, so listeners must outlive the client as described in Step 5. Call `stop()` first when the clear callbacks matter.
++Destroying a running client performs the transport half of `stop()` (goodbye, close, join) and dispatches no role teardown or clear callback; the only listener call is `on_release_high_performance()`, once for each hold the main loop granted and has not released. A request the main loop never delivered is dropped unheard, so the listener never sees a release without its request. Role-thread callbacks (`on_audio_output()`, `on_stream_boundary()`, `on_image_decode()`, visualizer deliveries) can still run until the destructor joins their role, so listeners must outlive the client as described in Step 5. Call `stop()` first when the clear callbacks matter.
+ 
+ ## Encryption and Pairing
+ 
+@@ -1351,7 +1362,7 @@ Most listener callbacks fire on the main loop thread (the thread calling `client
+ 
+ | Callback | Thread |
+ |---|---|
+-| `PlayerRoleListener::on_audio_output()` | Sync task background thread |
++| `PlayerRoleListener::on_audio_output()`, `on_stream_boundary()` | Sync task background thread |
+ | `ArtworkRoleListener::on_image_decode()` | Dedicated artwork decode thread |
+ | `ArtworkRoleListener::on_image_display()` | Main loop thread |
+ | `VisualizerRoleListener` data callbacks (`on_loudness()`, `on_beat()`, `on_f_peak()`, `on_spectrum_bins()`, `on_peak()`) | Dedicated visualizer drain thread, ordered against the stream callbacks on the main loop (see [VisualizerRoleListener](#visualizerrolelistener)) |
+@@ -1360,7 +1371,7 @@ Most listener callbacks fire on the main loop thread (the thread calling `client
+ 
+ Never call `loop()`, `start()` or `stop()` from a listener, role or provider callback. A callback on the main loop already runs inside one of the client's own calls (`loop()`, `start()`, `stop()` or its destructor), none of which supports being re-entered; a callback the table lists on another thread is off the main loop, where these calls never run. To stop or restart the client in response to a callback, record the request in the callback and act on it from the main loop between two `loop()` calls.
+ 
+-`PlayerRole::notify_audio_played()` is thread-safe and is designed to be called from an audio output callback thread.
++`PlayerRole::notify_audio_played()` and `notify_audio_dropped()` are thread-safe; the former is designed to be called from an audio output callback thread.
+ 
+ `ControllerRole::send_command()` is callable from any thread.
+ 
+diff --git a/docs/internals.md b/docs/internals.md
+index a32c36ac4af09f17180a7872a4ff9fc34ab5869c..1d50884b302a65b3d21b385abe8e64f015e80865 100644
+--- a/docs/internals.md
++++ b/docs/internals.md
+@@ -48,10 +48,11 @@ The primitives other than the Inbox and the inbound and outbound rings live in `
+ | `ProtocolTask` request slot (`post_requests()`, `LifecycleRequests`) | Any thread, latest-wins and never refused: `connect_to()` (the latest URL), `disconnect()` (the latest reason, and it drops a waiting `connect_to()`), `leave()`, the pairing-window gestures (the later of a confirm and a cancel), unpaired-access changes | The protocol task; at `stop()`, the joining thread for what the final tick left |
+ | Role command bits (the sync task's `EventFlags`; the visualizer's and artwork's on their item list's flags, through `InboundItemList::signal()`) | The protocol task, or the main loop in `stop()` (`COMMAND_STOP`, `COMMAND_STREAM_END`, ...); the main loop (the player's `COMMAND_START`, the visualizer's `COMMAND_ACK`, which the protocol task also signals for a stream event the full inbox ring dropped) | The role's thread |
+ | Sync-task stream ordinals (`SyncTask::started_ordinal_`, `ended_ordinal_`) | The main loop's start acknowledgement; the protocol task's stream end | Sync task (see [Stream End and Start](#stream-end-and-start)) |
++| Sync-task clear counts (`SyncTask::clear_count_`, `ended_clear_count_`) | The protocol task's `stream/clear`s without `from_timestamp`, and how many of them came before its latest stream end | Sync task (see `docs/playback-sync.md`) |
+ | Visualizer lifecycle ordinals (`VisualizerRole::Impl::boundary_ordinal`, `acked_ordinal`) | The protocol task's boundaries, and the trail an updating stream/start pulls `boundary_ordinal` up to; the main loop's acknowledgement of each stream event it fired or found `held_events` full for, of each replaced stream/start up to its trail, and the protocol task's of one the full inbox ring dropped | Visualizer drain thread, and the main loop for a teardown's owed end (see [Visualizer Stream Events](#visualizer-stream-events)) |
+ | Sync-task status bits (`TASK_RUNNING`, `TASK_IDLE`, `TASK_STOPPED` in its `EventFlags`) | Sync task | Main loop (`is_running()` gates a held STREAM_END), and the thread in `start()` waiting for IDLE |
+ | Artwork `SlotGate`s (`DrainTask::slot_gates`, under `slot_mutex`) | Artwork decode thread (arms a gate, parks a complete image); main loop (presents, acks) | Each other |
+-| `ShadowSlot` (sync-task playback progress) | The consumer's audio thread (`notify_audio_played()`) | Sync task |
++| `ShadowSlot` (sync-task playback progress) | The consumer's audio thread (`notify_audio_played()`, `notify_audio_dropped()`) | Sync task |
+ | `Inbox` (`src/inbox.h`, see [Inbox](#inbox)) | Protocol task, sync task, artwork decode thread | Main loop |
+ | `ConnectionManager` published state (each admitted slot's clock) | Protocol task (`refresh_published_state()`) | Any thread (`clock()`) |
+ | `RecordStore` | Protocol task (resolves and changes records) | Main loop (writes them to the provider) |
+@@ -199,7 +200,7 @@ Stream events the main loop drains together still end each stream before the nex
+ 
+ Each `on_audio_output()` write takes its format from the sync task's own decoded stream info (`SyncTask::write_to_sink()`), not from the params the main loop applies at STREAM_START, which can be ahead of the audio being written.
+ 
+-Signalling before pushing is what lets the `is_running()` gate in step 3 release only an end the sync task has already been told to honour. Step 5's wait is what makes step 3 safe: without it the sync task could pass through IDLE and back to ACTIVE before the main loop ever observed it not running, and the held STREAM_END would wait forever. `stream/clear` does not use this path; it signals the sync task directly and appends a marker item to its list, and the sync task discards up to the marker without leaving the stream, keeping its codec header: ACTIVE, or still in WAIT FOR CLIENT ACK. A `stream/clear` with `from_timestamp` appends no marker: the protocol task returns the listed chunks from the cut on itself and sets `COMMAND_STREAM_CUT`, and the sync task judges only the chunk it took before the clear, against the earliest cut made since it took that chunk (`InboundItemList::cut_since_take()`); a cut made earlier already reached the chunk on the list.
++Signalling before pushing is what lets the `is_running()` gate in step 3 release only an end the sync task has already been told to honour. Step 5's wait is what makes step 3 safe: without it the sync task could pass through IDLE and back to ACTIVE before the main loop ever observed it not running, and the held STREAM_END would wait forever. `stream/clear` does not use this path; it signals the sync task directly and appends a marker item to its list, and the sync task discards up to the marker without leaving the stream, keeping its codec header: ACTIVE, or still in WAIT FOR CLIENT ACK. No main-loop callback reports it; an ACTIVE task calls `on_stream_boundary()` itself, between its writes. A `stream/clear` with `from_timestamp` appends no marker: the protocol task returns the listed chunks from the cut on itself and sets `COMMAND_STREAM_CUT`, and the sync task judges only the chunk it took before the clear, against the earliest cut made since it took that chunk (`InboundItemList::cut_since_take()`); a cut made earlier already reached the chunk on the list.
+ 
+ The hold in step 3, and step 4, run in `PlayerRole::Impl::drain_events()`, which first applies any current server command (volume, mute, output delay), then walks `awaiting_sync_idle_events`:
+ 
+@@ -336,7 +337,7 @@ A field value outside the fixed range or length limit its definition gives, in a
+ | `group/update` | Merges into `group_slot`, from the primary admitted connection only; a `group_id` that is absent or not 43 base64url characters closes the connection, whichever connection sent it (`group_id_from_wire()`) |
+ | `stream/start` | Player writes the codec header, numbered with the stream's ordinal, into an item it acquires from the inbound ring (a bounded wait) and appends it to the sync task's list, then writes its params slot and pushes STREAM_START; visualizer records the negotiated types, spectrum bin count and downbeat tracking, moves its boundary on for a new stream (below), writes the admitted stream to its start slot and pushes STREAM_START; one that updates the running stream keeps the listed and held frames (roles/visualizer/v1.md "Server -> Client: stream/start visualizer object"); artwork marks its stream active, discards the pending image of each channel whose configuration changed, and appends a marker naming those channels to its decode thread's list. A malformed `stream/start` (`ParseOutcome::IGNORED`) ends the stream of each role whose section it carried, as a `stream/end` naming them does |
+ | `stream/end` | Pushes a STREAM_END event for the player and the visualizer and writes the artwork role's to its display slot, signals the sync task with the ordinal the stream ended and releases its listed audio from the player's quota, recalls the visualizer's listed frames and moves its boundary on (`VisualizerRole::Impl::move_boundary()`, `recall_frames()`; every stream command but an updating `stream/start` and a `stream/clear` with `from_timestamp`, and `cleanup()`, do both, and the drain thread returns the frame it holds; see [Visualizer Stream Events](#visualizer-stream-events)), and appends a marker for every channel to the artwork decode thread's list |
+-| `stream/clear` | Visualizer moves its boundary on (see `stream/end`) and pushes STREAM_CLEAR; player signals the sync task, releases its listed audio from the player's quota and appends a clear marker to its list. With `from_timestamp`, each returns its listed items from the cut on and signals its consumer thread, which judges the item it holds; no event is pushed |
++| `stream/clear` | Visualizer moves its boundary on (see `stream/end`) and pushes STREAM_CLEAR; player signals the sync task, releases its listed audio from the player's quota and appends a clear marker, numbered as the signal was, to its list. With `from_timestamp`, each returns its listed items from the cut on and signals its consumer thread, which judges the item it holds; no event is pushed |
+ | Pairing messages, `pair/abort`, `server/unpair` | The pairing state machine and record revocation in `ConnectionManager`; once a record is removed, each admitted connection whose listed commands are no longer those it is offered gets a new `client/state` (`SendspinClient::note_records_changed()`), and the connection that sent `server/unpair` is closed |
+ | `server/pair-finalize` | Commits the pending record to `RecordStore` in RAM and queues the provider write, then resends `client/state` to each admitted connection whose listed commands are no longer those it is offered (`SendspinClient::note_records_changed()`) |
+ | Player audio (binary) | `PlayerRole::Impl::handle_binary()` has a message too short for its header close the connection, ahead of every discard. A chunk is discarded while the adopted client/state snapshot reports the client unavailable (`SendspinClient::adopted_state_available()`), so the gate flips with the `client/state` the tick sends, or while the connection lacks `'playback'`; otherwise the handler charges its ring item to the player's quota and appends it to the sync task's list (a reassembled chunk is first copied into an item); over quota, it is dropped with a throttled warning |
+diff --git a/docs/playback-sync.md b/docs/playback-sync.md
+index f5ed4adb0745ba01c0458b4bed11bd5a2857fb00..f3753e34f6b745414b7b7a037c63281ab6f5311c 100644
+--- a/docs/playback-sync.md
++++ b/docs/playback-sync.md
+@@ -93,15 +93,17 @@ LOAD_CHUNK ──→ TRANSFER_AUDIO for the later pieces of a chunk already sync
+ - **SYNCHRONIZE_AUDIO** compares the chunk's playback time, converted to the client clock and adjusted for the output delay and `fixed_delay_us`, with the time the next written audio will actually play. An error beyond `HARD_SYNC_THRESHOLD_US`, or `HARD_SYNC_STEADY_THRESHOLD_US` in steady state, is corrected at once (a hard sync): silence is inserted when the audio is early, and late audio is dropped. Playback is in steady state once `STEADY_STATE_AFTER_US` of audio has been written since a stream start, a seek, an underrun, a chunk skipped or failing to decode, a hard sync, or a change of the output delay or of the sink's latency: a jump is then heard, while before it the error is better closed at once. A time filter update that moves the error is not counted, though roles/player/v1.md "Correction quality" would allow it: soft sync takes that error too. A smaller error beyond a frame's duration plus `DEAD_BAND_MARGIN_US` (`src/correction_rate.cpp`) is corrected gradually (a soft sync, see [Soft Sync](#soft-sync)); one inside that dead zone is not closed, only the drift made up for. The error is judged once per chunk: once any of its audio is released to the sink, its later pieces follow, still soft-synced, unless the sink has run dry since, and until then each piece is judged at its own time within the chunk, so a late chunk loses whole pieces up to the first it can still play. From stream start or a seek, and after any hard sync, the tighter `HARD_SYNC_SETTLE_THRESHOLD_US` applies until the error settles, and a hard sync outside alignment past `HARD_SYNC_THRESHOLD_US` is logged as a loss of sync. The hard sync thresholds are in `src/sync_task.cpp`.
+ - **TRANSFER_AUDIO** writes the PCM through `on_audio_output`. When a hard sync inserted silence, it writes that first and then returns to SYNCHRONIZE_AUDIO to re-check the audio it held back.
+ 
+-A `stream/clear` (a seek) keeps the stream ACTIVE: the inner loop drops the chunk in hand, decoded or not, and discards the encoded audio up to the clear marker the protocol task appended, keeps the decoder, playtime accounting and any codec header queued ahead of the marker, and re-enters INITIAL_SYNC, which resumes priming only if it had not finished and otherwise passes straight to LOAD_CHUNK. The next chunk then re-aligns under the alignment rules above. A clear that reaches the task in WAIT FOR CLIENT ACK discards the same way and keeps the held header, so the stream still starts on its acknowledgement.
++A `stream/clear` (a seek) keeps the stream ACTIVE: the inner loop drops the chunk in hand, decoded or not, and discards the encoded audio up to the clear marker the protocol task appended (the latest one's, when several clears came together), keeps the decoder, playtime accounting and any codec header queued ahead of the marker, and re-enters INITIAL_SYNC, which resumes priming only if it had not finished and otherwise passes straight to LOAD_CHUNK. The next chunk then re-aligns under the alignment rules above. A clear that reaches the task in WAIT FOR CLIENT ACK discards the same way and keeps the held header, so the stream still starts on its acknowledgement.
++
++What the sink holds from before the seek is the consumer's to drop: `cross_stream_boundary()` calls `on_stream_boundary()` between the last write from before the seek and the first after it, once per clear, and takes the frames the callback says it dropped off the newest runs of `QueuedAudio` and off what `SinkClock` counts as written. The next write is then due where the audio still playing ends, as long as the sink plays on without a gap. One left without audio may not: it fills the rest of its period up with silence, or was opened anew, and plays what follows later by that. So the filter starts over from its next report (see [Playback Progress](#playback-progress)). Averaged in, a few such steps of up to a period would pass for drift. The clear is not reported in WAIT FOR CLIENT ACK, where the sink holds nothing of this stream, only the tail of the one before. A `stream/end` that the task sees ahead of the clear before it does not hide it: the clears counted before the end are crossed on the way to IDLE. Those of a stream that ended before it ran are over with it: the task counts them as crossed, unreported, before it starts the next one.
+ 
+ A `stream/clear` with `from_timestamp` replaces only the audio from that time on and leaves alignment alone: the protocol task has already returned the listed chunks from the cut on, and the inner loop drops what is left of the chunk it took before the clear, decoded or not, only if that chunk starts at or after the cut, then loads the next one. The kept audio plays on, and the replacement chunk, timestamped from the cut, lines up with where it ends. If the sink already took audio from past the cut, that audio plays and the next chunk's hard sync drops the start of the replacement up to where it ends, as roles/player/v1.md "stream/clear player" requires: the first chunk decoded at or after the cut is aligned against `HARD_SYNC_SETTLE_THRESHOLD_US`, so only an overlap within it is left to soft sync; an overlap past `HARD_SYNC_THRESHOLD_US` outside alignment is logged as a loss of sync, a sign that `required_lead_time_ms` does not cover the sink's buffer.
+ 
+ ### Playback Progress
+ 
+-The "will actually play" estimate is fed back from the audio sink. The consumer calls `notify_audio_played()` from its audio thread as frames are consumed; that merges into the sync task's playback-progress `ShadowSlot` (frame counts summed, latest finish timestamp kept), which the inner loop takes on every iteration, with only a brief lock on either side. One report gives the finish timestamp plus the duration of the frames still buffered in the sink, each at the sample rate it was written at (`QueuedAudio`), which carries whatever jitter the sink's position has: milliseconds for one that moves in ticks. `SinkClock` (`src/sink_clock.h`) averages it out with a Kalman filter over the sink's offset from the client clock and its drift. Only the sink's side is filtered, since the time filter already smooths the server's: a change there is acted on at once. An error the sink's reports carry on average passes for output delay and stays. A sink that runs dry reports nothing while it plays its own silence, so an estimate trailing the current time by more than `HARD_SYNC_THRESHOLD_US` is moved up to the current time before the error is measured.
++The "will actually play" estimate is fed back from the audio sink. The consumer calls `notify_audio_played()` from its audio thread as frames are consumed; that merges into the sync task's playback-progress `ShadowSlot` (frame counts summed, latest finish timestamp kept), which the inner loop takes on every iteration, with only a brief lock on either side. One report gives the finish timestamp plus the duration of the frames still buffered in the sink, each at the sample rate it was written at (`QueuedAudio`), which carries whatever jitter the sink's position has: milliseconds for one that moves in ticks. `SinkClock` (`src/sink_clock.h`) averages it out with a Kalman filter over the sink's offset from the client clock and its drift. Only the sink's side is filtered, since the time filter already smooths the server's: a change there is acted on at once. An error the sink's reports carry on average passes for output delay and stays. Frames the sink dropped other than at a seek arrive the same way, from `notify_audio_dropped()`: the counts share the slot, and the inner loop books them out as `cross_stream_boundary()` does, with no report to `SinkClock`. A sink that runs dry reports nothing while it plays its own silence, so an estimate trailing the current time by more than `HARD_SYNC_THRESHOLD_US` is moved up to the current time before the error is measured.
+ 
+-The filter starts over from the next report, keeping the drift, when a stream starts and when the sink runs dry. A report further off than `MAX_REPORT_ERROR_US` is ignored unless the ones after it agree for `OUTLIER_RUN_US`, as they do when the sink's latency changed. It is taken at once when it is off by more than jitter can be (`MAX_JITTER_US`), and for `OUTLIER_RUN_US` after starting over, since a sink's first reports can be off.
++The filter starts over from the next report, keeping the drift, when a stream starts, when the sink runs dry and when it dropped audio. A report further off than `MAX_REPORT_ERROR_US` is ignored unless the ones after it agree for `OUTLIER_RUN_US`, as they do when the sink's latency changed. It is taken at once when it is off by more than jitter can be (`MAX_JITTER_US`), and for `OUTLIER_RUN_US` after starting over, since a sink's first reports can be off.
+ 
+ ### Soft Sync
+ 
+diff --git a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+index fbf5fb5a854434aa838505bc1e809edc9bf310e4..731ef87b795fd98212b26bf17d2efd52ed3f3b90 100644
 --- a/include/sendspin/player_role.h
 +++ b/include/sendspin/player_role.h
-@@ -142,6 +142,36 @@
-     /// not-yet-played accepted bytes here, or pre-seek audio replays after the seek.
-     virtual void on_stream_clear() {}
+@@ -93,10 +93,10 @@ enum class SendspinStreamEndReason : uint8_t {
  
-+    /// @brief Synchronous seek boundary, delivered on the SYNC TASK thread at the exact point the
-+    /// SDK applies a server stream/clear.
+ /// @brief Listener for player role events
+ ///
+-/// THREAD SAFETY: on_audio_output() fires on the sync task's background thread.
+-/// Implementations must be thread-safe for this method. on_stream_start(), on_stream_end(),
+-/// on_volume_changed(), on_mute_changed(), and on_output_delay_changed()
+-/// fire on the main loop thread via drain_events(). The listener must outlive the role.
++/// THREAD SAFETY: on_audio_output() and on_stream_boundary() fire on the sync task's background
++/// thread. Implementations must be thread-safe for these methods. on_stream_start(),
++/// on_stream_end(), on_volume_changed(), on_mute_changed(), and on_output_delay_changed() fire on
++/// the main loop thread via drain_events(). The listener must outlive the role.
+ class PlayerRoleListener {
+ public:
+     virtual ~PlayerRoleListener() = default;
+@@ -110,6 +110,20 @@ public:
+     virtual size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                                    uint32_t timeout_ms) = 0;
+ 
++    /// @brief Called at a seek (a stream/clear without from_timestamp) once the library has
++    /// discarded its own buffered audio, before the first write of the audio that follows
 +    ///
-+    /// Fires after every on_audio_write() for the pre-seek audio has returned and before any
-+    /// on_audio_write() carrying post-seek audio is issued, on the same thread as on_audio_write().
-+    /// That is a hard happens-before: unlike on_stream_clear(), which is inbox-queued and delivered
-+    /// on the main loop in arrival order and may therefore run after post-seek audio has already been
-+    /// accepted by a sink, an implementation that must fence its own sink can do so here without
-+    /// racing the post-seek writes. stream/clear is a seek within the open stream: no stream/start
-+    /// follows.
-+    ///
-+    /// The accepted-but-unplayed accounting below is the second half of the contract: the SDK keeps
-+    /// a ledger of frames the sink accepted minus frames it reported as played, and a sink-side
-+    /// discard would otherwise leave the discarded frames in that ledger forever, making the SDK
-+    /// treat correctly-timed post-seek audio as late and drop or silence it.
-+    ///
-+    /// @param clear_generation Monotonic count of stream/clear signals observed on this role;
-+    ///        strictly increases per applied boundary. Opaque beyond ordering.
-+    /// @return The number of PCM frames the implementation discarded from its sink at this boundary:
-+    ///         frames it had accepted from on_audio_write() but never reported as played through
-+    ///         notify_audio_played(). The SDK removes exactly this many frames from its
-+    ///         accepted-minus-played ledger and moves the predicted buffer playtime back by their
-+    ///         duration. Such frames are counted as dropped, never as played, so they must not
-+    ///         include frames already reported through notify_audio_played(). Return 0 if nothing
-+    ///         was discarded; the default returns 0, which preserves the pre-boundary drain model
-+    ///         for implementations that do not fence a sink here.
-+    virtual uint32_t on_stream_boundary(uint32_t /*clear_generation*/) {
++    /// The output may drop the audio it took before the seek instead of playing it out: it returns
++    /// how many frames it dropped, and the sync task takes them off the audio it counts as queued.
++    /// Only frames that never play count. Those that still play are reported with
++    /// notify_audio_played() as ever, which this callback may call. Seeks that arrive together are
++    /// reported once, and one before the first write of the stream may not be reported at all.
++    /// @param token Names the seek, and differs from the last one reported.
++    /// @return Frames dropped; 0, the default, lets the output play out what it holds
++    virtual uint32_t on_stream_boundary(uint32_t /*token*/) {
 +        return 0;
 +    }
 +
-     /// @brief Called when the volume is changed by the server
-     virtual void on_volume_changed(uint8_t /*volume*/) {}
+     /// @brief Called when a new audio stream starts
+     virtual void on_stream_start() {}
  
-diff -ruN a/src/sync_task.cpp b/src/sync_task.cpp
---- a/src/sync_task.cpp
-+++ b/src/sync_task.cpp
-@@ -158,6 +158,12 @@
-     if (!this->is_initialized()) {
-         return;
+@@ -120,8 +134,9 @@ public:
+     /// when one drops the 'playback' activity while the stream runs. The default calls
+     /// on_stream_end(), for a listener that treats every end alike.
+     ///
+-    /// What the output still plays of the stream is not to be reported with notify_audio_played()
+-    /// any more: the library would count it for the next stream and play all of that off its time.
++    /// What the output still plays or drops of the stream is not to be reported any more, neither
++    /// with notify_audio_played() nor with notify_audio_dropped(): the library would count it for
++    /// the next stream and play all of that off its time.
+     /// @param reason Why it ended. An end a role removal or a disconnect overtakes before it is
+     ///        reported carries the later reason.
+     virtual void on_stream_end(SendspinStreamEndReason /*reason*/) {
+@@ -195,6 +210,14 @@ public:
+     ///        averages out, but one late on average makes audio play that much early.
+     void notify_audio_played(uint32_t frames, int64_t timestamp);
+ 
++    /// @brief Called by the audio output when it dropped audio frames it had accepted, so that they
++    /// never play: the next write then plays that much earlier. Thread-safe.
++    ///
++    /// For a loss of the output's own, such as an output that had to be reopened. Those it drops at
++    /// a seek are returned from PlayerRoleListener::on_stream_boundary() instead.
++    /// @param frames Number of audio frames dropped, the ones accepted last
++    void notify_audio_dropped(uint32_t frames);
++
+     // ========================================
+     // State updates
+     // ========================================
+diff --git a/src/inbound_ring.h b/src/inbound_ring.h
+index 24b02dfcea80f0064564ae869c04c40ae0d9acce..1533ea63af7415d21c36a5ac5b7c906e0976aced 100644
+--- a/src/inbound_ring.h
++++ b/src/inbound_ring.h
+@@ -195,9 +195,10 @@ struct InboundItemHeader {
+     uint8_t local_returns;
+     /// Non-zero once InboundRing::charge() assigned the item to `holder`; never cleared.
+     uint8_t holder_set;
+-    /// Consumer-defined: the player's stream ordinal on a codec header item, the visualizer's
+-    /// lifecycle ordinal on a frame, the artwork channel (or, on a marker, the channel mask) on
+-    /// an artwork item, 0 on every other item.
++    /// Consumer-defined: the player's stream ordinal on a codec header item, the low 16 bits of the
++    /// clear's number on its stream/clear marker, the visualizer's lifecycle ordinal on a frame,
++    /// the artwork channel (or, on a marker, the channel mask) on an artwork item, 0 on every other
++    /// item.
+     uint16_t serial;
+ };
+ static_assert(std::is_trivially_copyable_v<InboundItemHeader> &&
+diff --git a/src/player_role.cpp b/src/player_role.cpp
+index 29baa2be900665e2c07caaae64b7182643e6e135..2356e579cd3d7bc7da7f1b8fc3203525fef33615 100644
+--- a/src/player_role.cpp
++++ b/src/player_role.cpp
+@@ -204,6 +204,12 @@ void PlayerRole::notify_audio_played(uint32_t frames, int64_t timestamp) {
      }
-+    // Stamp the boundary before it can be observed. The flag below is the only rendezvous, so the
-+    // generation is bumped here (acq_rel: ordered before the flag set on this thread, visible after
-+    // the flag read on the sync thread) rather than captured from a per-signal event. A coalesced
-+    // double signal therefore advances the token by two and the single applied boundary reports the
-+    // newer value, keeping the token monotonic across applied boundaries.
-+    this->clear_generation_.fetch_add(1, std::memory_order_acq_rel);
-     this->event_flags_.set(EventGroupBits::COMMAND_STREAM_CLEAR);
-     this->encoded_ring_buffer_->wake_receiver();
- }
-@@ -713,14 +719,20 @@
  }
  
- void SyncTask::apply_stream_clear(SyncContext& sync_context) {
-+    // Capture the monotonic boundary token and retire the command bit first: a stream/clear
-+    // signalled while this boundary is being applied must survive to produce its own later
-+    // boundary, and the token must be the value as observed here so it stays strictly increasing
-+    // across applied boundaries even if a new signal races in mid-call.
-+    const uint32_t boundary_token = this->clear_generation_.load(std::memory_order_acquire);
-+    this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
-+
-     // Drop in-flight decoded audio (it carries the pre-seek timestamp; appending post-seek audio to
-     // it would mis-stamp the buffer) and any pending hard-sync gap-fill silence. Codec/decoder
--    // state, buffered_frames and new_audio_client_playtime are deliberately left intact: the audio
--    // already handed to the sink keeps draining, and the next chunk's server timestamp lets the
--    // sync logic re-align on its own. Force hard_syncing on so that re-alignment uses the tight
--    // settle threshold (the post-seek timestamp jump would trigger it anyway, but this is
--    // explicit). initial_decode is left as-is: if priming has not finished the caller resumes it
--    // via the INITIAL_SYNC state; if it has, we must not re-prime an already-running sink.
-+    // state and initial_decode are left intact; the next chunk's server timestamp lets the sync
-+    // logic re-align on its own. Force hard_syncing on so that re-alignment uses the tight settle
-+    // threshold (the post-seek timestamp jump would trigger it anyway, but this is explicit).
-+    // initial_decode is left as-is: if priming has not finished the caller resumes it via the
-+    // INITIAL_SYNC state; if it has, we must not re-prime an already-running sink.
-     sync_context.silence_remaining = 0;
-     sync_context.release_chunk = false;
-     sync_context.hard_syncing = true;
-@@ -730,7 +742,50 @@
-     if (sync_context.decode_buffer != nullptr) {
-         sync_context.decode_buffer->decrease_buffer_length(sync_context.decode_buffer->available());
-     }
--    this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
-+
-+    // Fire the synchronous seek boundary on this (sync) thread, between the last pre-seek
-+    // on_audio_write() and the first post-seek one, once per distinct boundary token. The listener
-+    // fences its sink and returns the frames it discarded; those are removed from the
-+    // accepted-minus-played ledger so the post-seek sync does not mistake correctly-timed audio for
-+    // late. apply_stream_clear() is also reachable from decode_chunk()'s marker branch, where a
-+    // marker the flag path already handled for the same signal would otherwise re-deliver the
-+    // boundary and reset the ledger twice; a token already delivered is suppressed. A listener that
-+    // does not discard returns 0 (the default), leaving the ledger untouched.
-+    if (boundary_token != this->last_applied_boundary_) {
-+        this->last_applied_boundary_ = boundary_token;
-+        PlayerRoleListener* listener =
-+            this->player_impl_ != nullptr ? this->player_impl_->listener : nullptr;
-+        if (listener != nullptr) {
-+            this->apply_dropped_frames(sync_context, listener->on_stream_boundary(boundary_token));
-+        }
++void PlayerRole::notify_audio_dropped(uint32_t frames) {
++    if (this->impl_->sync_task && this->impl_->sync_task->is_running()) {
++        this->impl_->sync_task->notify_audio_dropped(frames);
 +    }
 +}
 +
-+void SyncTask::apply_dropped_frames(SyncContext& sync_context, uint32_t frames) {
-+    if (frames == 0) {
-+        return;
-+    }
-+    uint32_t dropped = frames;
-+    if (dropped > sync_context.buffered_frames) {
-+        // The ledger is the SDK's own upper bound on what the sink can still hold (accepted minus
-+        // reported-played), so a larger report is a consumer accounting error, not extra audio.
-+        SS_LOGW(TAG,
-+                "seek boundary: sink discarded %" PRIu32
-+                " frames but only %" PRIu32 " were buffered; clamping",
-+                frames, sync_context.buffered_frames);
-+        dropped = sync_context.buffered_frames;
-+    }
-+    if (dropped == 0) {
-+        return;
-+    }
-+    sync_context.buffered_frames -= dropped;
-+    // Move the predicted end of the buffered audio back by exactly the discarded duration: the
-+    // dropped frames were the sink's future timeline and no longer play, so buffered_frames and
-+    // new_audio_client_playtime must move together. This is a bookkeeping correction, not a played
-+    // event: the frames are NOT reported through notify_audio_played(), so they never masquerade as
-+    // hardware-played audio.
-+    sync_context.new_audio_client_playtime -=
-+        sync_context.current_stream_info.frames_to_microseconds(dropped);
+ void PlayerRole::update_volume(uint8_t volume) {
+     this->impl_->update_volume(volume);
+ }
+@@ -539,16 +545,19 @@ void PlayerRole::Impl::handle_stream_clear() {
+     // the sync task to discard buffered audio, then append a marker so it knows exactly where the
+     // discarded (pre-seek) audio ends and the new audio begins. The flag is set before the marker
+     // so the sync task starts draining (freeing ring space) before the marker is written.
+-    // No listener callback: a seek is not a stream lifecycle event for the consumer.
+-    this->sync_task->signal_stream_clear();
++    // No main-loop callback: a seek is not a stream lifecycle event for the consumer. The sync task
++    // reports it as on_stream_boundary(), between the audio on either side.
++    const uint32_t clear = this->sync_task->signal_stream_clear();
+     // roles/player/v1.md "Player Buffer Accounting": the clear resets the server's count, so it
+     // may refill the whole advertised buffer before the sync task discards the old audio. Release
+     // the old audio's charge now so that refill is not dropped over quota.
+     this->sync_task->inbound().release_charges();
+-    if (!this->sync_task->inbound().hand_local(
+-            nullptr, 0,
+-            {.data_len = 0, .serial = 0, .type = CHUNK_TYPE_STREAM_CLEAR_MARKER, .data_offset = 0},
+-            generation)) {
++    if (!this->sync_task->inbound().hand_local(nullptr, 0,
++                                               {.data_len = 0,
++                                                .serial = static_cast<uint16_t>(clear),
++                                                .type = CHUNK_TYPE_STREAM_CLEAR_MARKER,
++                                                .data_offset = 0},
++                                               generation)) {
+         // The marker couldn't be appended (no ring space). The sync task will
+         // still drain to empty and apply the clear, but the pre-seek/post-seek boundary is lost,
+         // so new audio may be discarded along with the old.
+diff --git a/src/sink_clock.cpp b/src/sink_clock.cpp
+index 83b5bf12457cbb218f87fbfde4c3078b523ecbcb..2f942c0ed75477a670c2746283438e739be6d5c7 100644
+--- a/src/sink_clock.cpp
++++ b/src/sink_clock.cpp
+@@ -51,9 +51,15 @@ void SinkClock::add_written(uint32_t frames, uint32_t sample_rate) {
+         static_cast<double>(frames) * static_cast<double>(US_PER_SECOND) / sample_rate;
  }
  
++void SinkClock::remove_written(uint32_t frames, uint32_t sample_rate) {
++    this->written_us_ -=
++        static_cast<double>(frames) * static_cast<double>(US_PER_SECOND) / sample_rate;
++    this->dropped_ = true;
++}
++
+ bool SinkClock::report(int64_t finish_us, int64_t queued_us) {
+     const double measured_us = static_cast<double>(finish_us + queued_us) - this->written_us_;
+-    if (!this->seeded_) {
++    if (!this->seeded_ || this->dropped_) {
+         this->seed(measured_us, finish_us);
+         return true;
+     }
+@@ -130,6 +136,7 @@ void SinkClock::seed(double offset_us, int64_t time_us) {
+     this->seeded_us_ = time_us;
+     this->outliers_.count = 0;
+     this->seeded_ = true;
++    this->dropped_ = false;
+ }
+ 
+ }  // namespace sendspin
+diff --git a/src/sink_clock.h b/src/sink_clock.h
+index 07ed9bce9cad1777751797c46f771588a2137b6b..23eb74c3ab3137cd3ea753efaf1fbdb11ff5af21 100644
+--- a/src/sink_clock.h
++++ b/src/sink_clock.h
+@@ -31,7 +31,8 @@ namespace sendspin {
+  * output's clock is filtered: the server's has its own filter (SendspinTimeFilter).
+  *
+  * Usage:
+- * 1. Call add_written() with every write the output accepted
++ * 1. Call add_written() with every write the output accepted, and remove_written() with what it
++ *    dropped again unplayed
+  * 2. Call report() with every playback report
+  * 3. Read playtime_us() and drift_ppm()
+  *
+@@ -47,12 +48,18 @@ public:
+     /// @brief Counts `frames` accepted by the output at `sample_rate`
+     void add_written(uint32_t frames, uint32_t sample_rate);
+ 
++    /// @brief Takes back `frames` of add_written() that the output dropped unplayed: the next audio
++    /// written plays that much earlier. The offset stays until the next report, which starts the
++    /// estimate over: an output left without audio fills its period up with silence, or was opened
++    /// anew, and plays all that follows later by that. The drift stays.
++    void remove_written(uint32_t frames, uint32_t sample_rate);
++
+     /// @brief Takes a playback report
+     /// @param finish_us Client time the played audio finishes at.
+     /// @param queued_us Duration of the audio written and not yet reported played, 0 for an output
+     ///        that reports each write as it takes it.
+-    /// @return Whether the estimate started over from it: it was the first, or the output's latency
+-    ///         changed.
++    /// @return Whether the estimate started over from it: it was the first, also since the output
++    ///         dropped audio, or the output's latency changed.
+     bool report(int64_t finish_us, int64_t queued_us);
+ 
+     /// @brief Client time the next audio written plays at
+@@ -93,7 +100,8 @@ private:
+     int64_t seeded_us_{0};  // When offset_us_ was last taken over by seed()
+ 
+     // 8-bit fields
+-    bool seeded_{false};  // offset_us_ comes from a report
++    bool seeded_{false};   // offset_us_ comes from a report
++    bool dropped_{false};  // The output dropped audio since the last report
+ 
+     /// Variance of the drift before any report, (10 ppm)^2: a drift past it is learned in seconds
+     /// all the same, while a higher one takes the first reports' jitter for drift.
+diff --git a/src/sync_task.cpp b/src/sync_task.cpp
+index 8059ec4b034e86cbeae2faab748d766cd697bed3..466d0ed6e3190c6d2f00dabc26d0ea7b9aec3d9a 100644
+--- a/src/sync_task.cpp
++++ b/src/sync_task.cpp
+@@ -217,6 +217,20 @@ bool QueuedAudio::remove(uint32_t frames) {
+     return true;
+ }
+ 
++QueuedAudio::Run QueuedAudio::take_newest(uint32_t max_frames) {
++    if (this->runs_.empty()) {
++        return {};
++    }
++    Run& newest = this->runs_[this->runs_.size() - 1];
++    const Run taken{.sample_rate = newest.sample_rate,
++                    .frames = std::min(newest.frames, max_frames)};
++    newest.frames -= taken.frames;
++    if (newest.frames == 0) {
++        this->runs_.erase(this->runs_.begin() + (this->runs_.size() - 1));
++    }
++    return taken;
++}
++
+ uint32_t QueuedAudio::frames() const {
+     uint32_t frames = 0;
+     for (const Run& run : this->runs_) {
+@@ -303,16 +317,22 @@ void SyncTask::signal_stream_end(uint16_t ordinal) {
+     // then wake, so the task observes the command after leaving an item list take; without the
+     // wake an idle task would only notice at its next idle-receive timeout.
+     this->ended_ordinal_.store(ordinal, std::memory_order_release);
++    this->ended_clear_count_.store(this->clear_count_.load(std::memory_order_relaxed),
++                                   std::memory_order_release);
+     this->event_flags_.set(EventGroupBits::COMMAND_STREAM_END);
+     this->inbound_.items().wake_receiver();
+ }
+ 
+-void SyncTask::signal_stream_clear() {
++uint32_t SyncTask::signal_stream_clear() {
+     if (!this->is_initialized()) {
+-        return;
++        return 0;
+     }
++    // The count before the flag: the task clears the flag before reading the count, so a clear
++    // counted after that read leaves the flag set for its own discard.
++    const uint32_t clear = this->clear_count_.fetch_add(1, std::memory_order_release) + 1;
+     this->event_flags_.set(EventGroupBits::COMMAND_STREAM_CLEAR);
+     this->inbound_.items().wake_receiver();
++    return clear;
+ }
+ 
+ void SyncTask::signal_stream_cut() {
+@@ -367,8 +387,18 @@ void SyncTask::notify_audio_played(uint32_t frames, int64_t timestamp) {
+         [](PlaybackProgress& current, PlaybackProgress&& delta) {
+             current.frames_played += delta.frames_played;
+             current.finish_timestamp = delta.finish_timestamp;
++            current.played_reported = true;
+         },
+-        PlaybackProgress{frames, timestamp});
++        PlaybackProgress{
++            .finish_timestamp = timestamp, .frames_played = frames, .played_reported = true});
++}
++
++void SyncTask::notify_audio_dropped(uint32_t frames) {
++    this->playback_progress_slot_.merge(
++        [](PlaybackProgress& current, PlaybackProgress&& delta) {
++            current.frames_dropped += delta.frames_dropped;
++        },
++        PlaybackProgress{.frames_dropped = frames});
+ }
+ 
+ // ============================================================================
+@@ -762,10 +792,9 @@ DecodeResult SyncTask::decode_chunk(SyncContext& sync_context) {
+     if (sync_context.encoded_item != nullptr &&
+         chunk_type(sync_context.encoded_item) == CHUNK_TYPE_STREAM_CLEAR_MARKER) {
+         // Reached the stream/clear marker before the inner loop noticed COMMAND_STREAM_CLEAR
+-        // (the marker was at the front of an otherwise-empty list). Apply the clear here.
+-        this->inbound_.return_item(sync_context.encoded_item);
+-        sync_context.encoded_item = nullptr;
+-        this->apply_stream_clear(sync_context);
++        // (the marker was at the front of an otherwise-empty list), or one whose clear was applied
++        // before it was listed. Apply the clear here.
++        this->discard_to_clear_marker(sync_context);
+         return DecodeResult::SKIPPED;
+     }
+ 
+@@ -931,7 +960,11 @@ bool SyncTask::wait_for_codec_header(SyncContext& sync_context) {
+             return true;
+         }
+         // Stale audio data, a leftover stream/clear marker, or the codec header of a stream that
+-        // ended before this task took it: discard it
++        // ended before this task took it: discard it. The clear of a marker is over with it, so
++        // the next stream's end does not find it still to cross.
++        if (chunk_type(item) == CHUNK_TYPE_STREAM_CLEAR_MARKER) {
++            this->cross_stream_boundary(sync_context, this->clear_of(item));
++        }
+         this->inbound_.return_item(item);
+     }
+     return false;
+@@ -949,6 +982,10 @@ bool SyncTask::wait_for_start_acknowledgement(SyncContext& sync_context) {
+             if (sync_context.encoded_item == nullptr) {
+                 return false;  // A stream/end landed first and ended the held header's stream
+             }
++            // The discard may have taken a later stream's header, handed over behind a stream/end
++            // that came after `flags` was read. Started before that end is handled, the later
++            // stream would be ended by it.
++            continue;
+         }
+         const uint16_t header_ordinal = inbound_item_header(sync_context.encoded_item)->serial;
+         // Clear the wake before reading the ordinal (see signal_stream_start()). Whether one
+@@ -988,7 +1025,43 @@ void SyncTask::apply_stream_clear(SyncContext& sync_context) {
+     // so a pre-seek loss of sync still logs its recovery once we re-align.
+     sync_context.aligning = true;
+     sync_context.undisturbed_us = 0;
+-    this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
++}
++
++void SyncTask::cross_stream_boundary(SyncContext& sync_context, uint32_t clear) {
++    if (!count_after<uint32_t>(clear, sync_context.crossed_clear)) {
++        return;
++    }
++    sync_context.crossed_clear = clear;
++    if (!this->is_running() || this->player_impl_->listener == nullptr) {
++        return;
++    }
++    const uint32_t dropped = this->player_impl_->listener->on_stream_boundary(clear);
++    if (dropped > 0) {
++        book_out_dropped(sync_context, dropped);
++    }
++}
++
++void SyncTask::book_out_dropped(SyncContext& sync_context, uint32_t dropped) {
++    // Booked as writes that never happened rather than as a report of frames played: a report
++    // carries a finish time, which these frames have none of, and SinkClock would take the step it
++    // makes for jitter.
++    uint32_t remaining = dropped;
++    while (remaining > 0) {
++        const QueuedAudio::Run run = sync_context.queued_audio.take_newest(remaining);
++        if (run.frames == 0) {
++            SS_LOGW(TAG, "The output dropped %" PRIu32 " frames but only %" PRIu32 " were queued",
++                    dropped, dropped - remaining);
++            break;
++        }
++        sync_context.sink_clock.remove_written(run.frames, run.sample_rate);
++        remaining -= run.frames;
++    }
++    sync_context.new_audio_client_playtime = sync_context.sink_clock.playtime_us();
++}
++
++uint32_t SyncTask::clear_of(void* marker) const {
++    const uint32_t count = this->clear_count_.load(std::memory_order_acquire);
++    return count - static_cast<uint16_t>(count - inbound_item_header(marker)->serial);
+ }
+ 
+ void SyncTask::apply_stream_cut(SyncContext& sync_context, SyncTaskState& sync_state) {
+@@ -1022,16 +1095,21 @@ void SyncTask::apply_stream_cut(SyncContext& sync_context, SyncTaskState& sync_s
+ 
  void SyncTask::discard_to_clear_marker(SyncContext& sync_context) {
-diff -ruN a/src/sync_task.h b/src/sync_task.h
+     // A stream/clear arrived: discard the audio queued up to the marker the protocol task appends
+-    // right after signaling. The newest pending codec header on the way is kept in encoded_item,
+-    // as the audio after the marker needs it: the header WAIT FOR CLIENT ACK holds, or one queued
+-    // ahead of the marker.
++    // right after signaling, past the marker of an earlier clear when two came together. The newest
++    // pending codec header on the way is kept in encoded_item, as the audio after the marker needs
++    // it: the header WAIT FOR CLIENT ACK holds, or one queued ahead of the marker.
++    // The flag is cleared before the count is read (see signal_stream_clear()).
++    this->event_flags_.clear(EventGroupBits::COMMAND_STREAM_CLEAR);
++    const uint32_t clear = this->clear_count_.load(std::memory_order_acquire);
+     this->drop_chunk(sync_context);
+     void* header = nullptr;
+     void* item =
+         sync_context.encoded_item != nullptr ? sync_context.encoded_item : this->take_item(0);
+     sync_context.encoded_item = nullptr;
+     while (item != nullptr) {
+-        const ChunkType type = chunk_type(item);
++        const bool latest_marker =
++            chunk_type(item) == CHUNK_TYPE_STREAM_CLEAR_MARKER &&
++            inbound_item_header(item)->serial == static_cast<uint16_t>(clear);
+         if (this->is_pending_header(item)) {
+             if (header != nullptr) {
+                 this->inbound_.return_item(header);
+@@ -1040,13 +1118,14 @@ void SyncTask::discard_to_clear_marker(SyncContext& sync_context) {
+         } else {
+             this->inbound_.return_item(item);
+         }
+-        if (type == CHUNK_TYPE_STREAM_CLEAR_MARKER || (this->event_flags_.get() & COMMAND_STOP)) {
++        if (latest_marker || (this->event_flags_.get() & COMMAND_STOP) != 0) {
+             break;
+         }
+         item = this->take_item(0);
+     }
+     sync_context.encoded_item = header;
+     this->apply_stream_clear(sync_context);
++    this->cross_stream_boundary(sync_context, clear);
+ }
+ 
+ void SyncTask::release_held_item(SyncContext& sync_context) {
+@@ -1094,7 +1173,13 @@ void SyncTask::reset_context(SyncContext& sync_context) {
+ void SyncTask::process_playback_progress(SyncContext& sync_context) {
+     PlaybackProgress playback_progress{};
+     if (this->playback_progress_slot_.take(playback_progress)) {
+-        uint32_t frames_played = playback_progress.frames_played;
++        if (playback_progress.frames_dropped > 0) {
++            book_out_dropped(sync_context, playback_progress.frames_dropped);
++        }
++        if (!playback_progress.played_reported) {
++            return;
++        }
++        const uint32_t frames_played = playback_progress.frames_played;
+ 
+         if (sync_context.initial_decode && frames_played) {
+             // First audio reached the sink. Queue the extra startup silence (replacing any unsent
+@@ -1228,6 +1313,13 @@ void SyncTask::thread_entry(void* params) {
+         // queued_audio tracking.
+         this_task->playback_progress_slot_.reset();
+ 
++        // The clears counted at the latest stream end are over with their streams, also one this
++        // task never met: an end seen first has it leave, IDLE clears the flag, and a teardown
++        // recalls the marker. Still before TASK_RUNNING, so none of them reaches the listener. A
++        // clear of this stream is not among them unless this stream has ended too.
++        this_task->cross_stream_boundary(
++            sync_context, this_task->ended_clear_count_.load(std::memory_order_acquire));
++
+         this_task->event_flags_.set(EventGroupBits::TASK_RUNNING);
+ 
+         // Decode the initial codec header
+@@ -1273,6 +1365,13 @@ void SyncTask::thread_entry(void* params) {
+             }
+         }
+ 
++        // A seek the stream/end behind it overtook: what the output holds from before the seek is
++        // dropped all the same, not played out as the tail of the stream.
++        if ((this_task->event_flags_.get() & COMMAND_STOP) == 0) {
++            this_task->cross_stream_boundary(
++                sync_context, this_task->ended_clear_count_.load(std::memory_order_acquire));
++        }
++
+         // Release a borrowed item: reset_context() drops the pointer without returning it, and a
+         // transport may be waiting on ring space behind it.
+         this_task->release_held_item(sync_context);
+diff --git a/src/sync_task.h b/src/sync_task.h
+index 75ed56c60301226c120e663de8a883106d65cf1a..8516f84d47e829a500d6edfc03f191fad77ed9fe 100644
 --- a/src/sync_task.h
 +++ b/src/sync_task.h
-@@ -168,6 +168,7 @@
-     /// The task discards buffered audio up to the CHUNK_TYPE_STREAM_CLEAR_MARKER that the caller
-     /// must enqueue immediately after this call, then keeps processing the same stream with its
-     /// existing codec, decoder, and playtime accounting intact. It does not return to idle.
-+    /// Each signal advances the monotonic clear generation the applied boundary carries.
-     /// Thread-safe: may be called from any context.
-     void signal_stream_clear();
+@@ -37,10 +37,12 @@
  
-@@ -265,8 +266,23 @@
-     /// accounting, and initial_decode are left intact; the next chunk's server timestamp lets the
-     /// sync logic re-align on its own. The caller re-enters the loop at INITIAL_SYNC so unfinished
-     /// priming resumes.
-+    ///
-+    /// Also the single seek-boundary call site: it fires the listener's synchronous
-+    /// on_stream_boundary() on this (sync) thread and applies the frames that implementation
-+    /// reports it discarded to the accepted-minus-played ledger.
+ namespace sendspin {
+ 
+-/// @brief Timing feedback from the audio output: frames played and the finish timestamp
++/// @brief Feedback from the audio output since the sync thread last took it
+ struct PlaybackProgress {
+-    uint32_t frames_played;    // Number of audio frames played since last progress update
+-    int64_t finish_timestamp;  // The timestamp when the audio frames should finish playing
++    int64_t finish_timestamp{0};  // When the audio frames played should finish playing
++    uint32_t frames_played{0};
++    uint32_t frames_dropped{0};   // Accepted earlier, and will not play
++    bool played_reported{false};  // Holds a playback report, so finish_timestamp is set
+ };
+ 
+ /// @brief The audio the sink accepted and has not yet reported played, kept as runs of one sample
+@@ -51,6 +53,11 @@ struct PlaybackProgress {
+ /// their old duration.
+ class QueuedAudio {
+ public:
++    struct Run {
++        uint32_t sample_rate{0};
++        uint32_t frames{0};
++    };
++
+     /// @brief Appends `frames` written at `sample_rate`
+     void add(uint32_t sample_rate, uint32_t frames);
+ 
+@@ -58,6 +65,10 @@ public:
+     /// @return false when more were played than were queued; the queue is then empty.
+     bool remove(uint32_t frames);
+ 
++    /// @brief Takes up to `max_frames` off the newest run, the audio an output drops first
++    /// @return What was taken, no frames once the queue is empty.
++    Run take_newest(uint32_t max_frames);
++
+     /// @brief The frames queued, across every run
+     uint32_t frames() const;
+ 
+@@ -70,11 +81,6 @@ public:
+     }
+ 
+ protected:
+-    struct Run {
+-        uint32_t sample_rate{0};
+-        uint32_t frames{0};
+-    };
+-
+     /// A sink plays out one format before opening the next (integration guide, PlayerRoleListener),
+     /// so it holds two runs while its reports for the older lag; two more cover updates in that
+     /// lag. Past them add() folds the second oldest run into the next.
+@@ -155,6 +161,7 @@ struct SyncContext {
+ 
+     // 32-bit fields
+     uint32_t chunk_frames_decoded{0};  // Frames the current chunk has decoded to so far
++    uint32_t crossed_clear{0};         // The latest clear cross_stream_boundary() took
+ 
+     // 16-bit fields
+     uint16_t active_ordinal{0};   // Ordinal of the codec header the active stream started on
+@@ -254,8 +261,9 @@ public:
+     /// The task discards buffered audio up to the CHUNK_TYPE_STREAM_CLEAR_MARKER that the caller
+     /// must append immediately after this call, then keeps processing the same stream with its
+     /// existing codec, decoder, and playtime accounting intact. It does not return to idle.
+-    /// Thread-safe: may be called from any context.
+-    void signal_stream_clear();
++    /// Protocol task (the one writer of clear_count_).
++    /// @return The clear's number, whose low 16 bits the marker carries as its serial.
++    uint32_t signal_stream_clear();
+ 
+     /// @brief Signals the sync task that a stream/clear with from_timestamp discarded the listed
+     /// audio from a cut on (InboundItemList::discard_from()). Non-blocking. The task drops the
+@@ -293,6 +301,11 @@ public:
+     /// @param timestamp Client timestamp when the audio finished playing.
+     void notify_audio_played(uint32_t frames, int64_t timestamp);
+ 
++    /// @brief Called by the audio output when it dropped frames it had accepted, other than at a
++    /// seek (PlayerRoleListener::on_stream_boundary())
++    /// Thread-safe: may be called from any context.
++    void notify_audio_dropped(uint32_t frames);
++
+ protected:
+     /// @brief Entry point for the persistent sync background thread; `params` is the owning
+     /// SyncTask.
+@@ -400,17 +413,29 @@ protected:
+     /// already have consumed before taking the header.
+     bool is_pending_header(void* item) const;
+ 
+-    /// @brief Handles a stream/clear (seek): drops the current chunk (drop_chunk()), discards
+-    /// queued chunks up to (and including) the CHUNK_TYPE_STREAM_CLEAR_MARKER, keeping the newest
+-    /// pending codec header in `encoded_item`, then applies apply_stream_clear()
++    /// @brief Handles a stream/clear (seek): clears COMMAND_STREAM_CLEAR, drops the current chunk
++    /// (drop_chunk()), discards queued chunks up to (and including) the latest clear's
++    /// CHUNK_TYPE_STREAM_CLEAR_MARKER, keeping the newest pending codec header in `encoded_item`,
++    /// then applies apply_stream_clear() and cross_stream_boundary()
+     void discard_to_clear_marker(SyncContext& sync_context);
+ 
+-    /// @brief Drops pending silence (it carries the pre-seek timeline), forces hard_syncing on, and
+-    /// clears COMMAND_STREAM_CLEAR. Codec/decoder state, playtime accounting, and initial_decode
+-    /// are left intact; the next chunk's server timestamp lets the sync logic re-align on its own.
+-    /// The caller re-enters the loop at INITIAL_SYNC so unfinished priming resumes.
++    /// @brief Drops pending silence (it carries the pre-seek timeline) and forces hard_syncing on.
++    /// Codec/decoder state, playtime accounting, and initial_decode are left intact; the next
++    /// chunk's server timestamp lets the sync logic re-align on its own. The caller re-enters the
++    /// loop at INITIAL_SYNC so unfinished priming resumes.
      void apply_stream_clear(SyncContext& sync_context);
  
-+    /// @brief Removes `frames` consumer-discarded frames from the accepted-minus-played ledger.
-+    ///
-+    /// Called only from apply_stream_clear(), for the count the listener's on_stream_boundary()
-+    /// returned. `frames` is clamped to buffered_frames: the ledger is the SDK's own upper bound on
-+    /// what the sink still holds, so a larger report is a consumer accounting error, not extra
-+    /// audio. buffered_frames and new_audio_client_playtime move together (the predicted end of the
-+    /// buffered audio moves back by exactly the discarded duration) so the post-seek sync does not
-+    /// treat correctly-timed audio as late. Deliberately does not report the frames as played: this
-+    /// is a bookkeeping correction, not a hardware-played event.
-+    void apply_dropped_frames(SyncContext& sync_context, uint32_t frames);
++    /// @brief Reports clear `clear` to the listener (PlayerRoleListener::on_stream_boundary()) and
++    /// books the frames it dropped out of queued_audio, sink_clock and new_audio_client_playtime.
++    /// No call for a clear already crossed, and none while no stream is active, where the clear
++    /// only counts as crossed: the output then holds nothing of this stream, only what an ended one
++    /// left it to play out.
++    void cross_stream_boundary(SyncContext& sync_context, uint32_t clear);
 +
-     /// @brief Resets SyncContext between streams without deallocating buffers
-     void reset_context(SyncContext& sync_context);
++    /// @brief The number of the clear a CHUNK_TYPE_STREAM_CLEAR_MARKER belongs to, from the low 16
++    /// bits it carries
++    uint32_t clear_of(void* marker) const;
++
+     /// @brief Handles COMMAND_STREAM_CUT: clears it, then drops the current chunk (drop_chunk())
+     /// and the gap silence ahead of it when it starts at or after
+     /// InboundItemList::cut_since_take(), moving `sync_state` to LOAD_CHUNK, and notes the cut
+@@ -430,9 +455,13 @@ protected:
+     /// playtime.
+     void process_playback_progress(SyncContext& sync_context);
  
-@@ -284,6 +300,17 @@
++    /// @brief Takes `dropped` frames the output accepted last, and will not play, out of
++    /// queued_audio and sink_clock, and updates new_audio_client_playtime
++    static void book_out_dropped(SyncContext& sync_context, uint32_t dropped);
++
+     // Struct fields
+     EventFlags event_flags_;
+-    // Latest-wins slot that merges (sum frames, keep latest finish_timestamp)
++    // Latest-wins slot that merges (sum the frame counts, keep latest finish_timestamp)
      // updates from the audio callback and is drained by the sync thread.
      ShadowSlot<PlaybackProgress> playback_progress_slot_;
      std::thread sync_thread_;
-+    /// Monotonic count of stream/clear signals observed on this role. Incremented on the signalling
-+    /// (network) thread before the COMMAND_STREAM_CLEAR bit is set, and read on the sync thread when
-+    /// a boundary is applied, so each applied on_stream_boundary() carries a token at least as new
-+    /// as the signal that caused it and strictly greater than the previous applied boundary's.
-+    std::atomic<uint32_t> clear_generation_{0};
-+    /// Sync-thread only: the token of the last boundary whose listener callback was delivered.
-+    /// apply_stream_clear() runs from two paths (the flag check and decode_chunk()'s marker branch)
-+    /// and a marker can be applied after the flag path already handled the same signal; delivering
-+    /// on_stream_boundary() a second time for one token would double-fire the consumer's fence and
-+    /// reset the ledger twice, so a boundary whose token has already been delivered is suppressed.
-+    uint32_t last_applied_boundary_{0};
- 
+@@ -443,6 +472,16 @@ protected:
      // Pointer fields
-     ConnectionManager* conn_manager_{nullptr};
+     PlayerRole::Impl* player_impl_{nullptr};
+ 
++    // 32-bit fields
++    /// The stream/clears signalled so far (signal_stream_clear()), which numbers each. Written on
++    /// the protocol task before COMMAND_STREAM_CLEAR is set; read on the sync thread after it
++    /// clears the bit.
++    std::atomic<uint32_t> clear_count_{0};
++    /// clear_count_ at the latest signal_stream_end(): the clears no later stream has to cross.
++    /// Written before COMMAND_STREAM_END is set; read on the sync thread, as a stream leaves and
++    /// before the next one runs.
++    std::atomic<uint32_t> ended_clear_count_{0};
++
+     // 16-bit fields
+     /// The stream ordinal the main loop last acknowledged (signal_stream_start()). Written on the
+     /// main loop before COMMAND_START is set; read on the sync thread after it clears the bit.
+diff --git a/tests/test_client_lifecycle.cpp b/tests/test_client_lifecycle.cpp
+index d578681cd751297e5f557892264404d205008099..4b5fac7e7c00a1d67e0b257b5ab790a361278a62 100644
+--- a/tests/test_client_lifecycle.cpp
++++ b/tests/test_client_lifecycle.cpp
+@@ -4619,10 +4619,12 @@ void drain_ring_as_protocol_task(InboundRing& ring, const ConnectionList& connec
+ /// lock the client's own loop needs. Protocol-task work: the caller plays the task
+ /// (play_protocol_task()). A batch that finds the ring full or the quota spent stops early; the
+ /// caller's next batch retries.
+-void feed_marked_chunks(PlayerRole::Impl& impl, int64_t first_timestamp, int count) {
++/// @param mark The byte the chunks are filled with.
++void feed_marked_chunks(PlayerRole::Impl& impl, int64_t first_timestamp, int count,
++                        uint8_t mark = SINK_AUDIO_MARK) {
+     SyncTask& sync_task = *impl.sync_task;
+     constexpr size_t FRAME_OFFSET = 13;  // type byte, server timestamp, send_ahead
+-    std::vector<uint8_t> message(FRAME_OFFSET + SINK_CHUNK_BYTES, SINK_AUDIO_MARK);
++    std::vector<uint8_t> message(FRAME_OFFSET + SINK_CHUNK_BYTES, mark);
+     message[0] = SENDSPIN_BINARY_PLAYER_AUDIO;
+     std::fill(message.begin() + 9, message.begin() + FRAME_OFFSET, 0);
+     int64_t timestamp = first_timestamp;
+@@ -4882,6 +4884,281 @@ TEST(ClientLifecycle, TheSyncTaskConvertsEachChunkWithTheCurrentOffset) {
+     EXPECT_EQ(listener.stream_ends, 1);
+ }
+ 
++/// An audio output with a queue of its own that plays on a thread of its own, which reports what it
++/// played as it plays it, and that drops its queue at a seek and at a stream end that is not the
++/// server's own. Logs what reached it in order: the mark of each new kind of chunk written (0 for
++/// silence left out, the same mark again only after a boundary or an end), each boundary and each
++/// stream end.
++class QueueingSink : public PlayerRoleListener {
++public:
++    explicit QueueingSink(PlayerRole& player) : player_(player), audio_thread_([this] {
++        this->play();
++    }) {}
++    ~QueueingSink() override {
++        {
++            const std::lock_guard<std::mutex> lock(this->mutex_);
++            this->stopping_ = true;
++        }
++        this->audio_thread_.join();
++    }
++
++    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
++                           uint32_t timeout_ms) override {
++        std::unique_lock<std::mutex> lock(this->mutex_);
++        this->sync_thread_ = std::this_thread::get_id();
++        this->in_write_ = true;
++        this->changed_.notify_all();
++        this->changed_.wait(lock, [this] { return !this->held_; });
++        this->in_write_ = false;
++        if (!this->changed_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                                     [this] { return this->queued_ < QUEUE_FRAMES; })) {
++            return 0;
++        }
++        this->queued_ += static_cast<uint32_t>(pcm.size() / SINK_FRAME_BYTES);
++        if (pcm.back() != 0 && pcm.back() != this->last_mark_) {
++            this->last_mark_ = pcm.back();
++            this->log_.push_back(pcm.back());
++        }
++        return pcm.size();
++    }
++    uint32_t on_stream_boundary(uint32_t /*token*/) override {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        EXPECT_EQ(std::this_thread::get_id(), this->sync_thread_);
++        this->log_.push_back(BOUNDARY);
++        this->last_mark_ = 0;
++        return std::exchange(this->queued_, 0);
++    }
++    void on_stream_end(SendspinStreamEndReason reason) override {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        this->log_.push_back(END);
++        this->last_mark_ = 0;
++        this->end_reason_ = reason;
++        if (reason != SendspinStreamEndReason::NATURAL) {
++            this->queued_ = 0;
++        }
++    }
++
++    /// Keeps the sync task's next write from returning, once it is inside it, until release().
++    void hold_in_write() {
++        std::unique_lock<std::mutex> lock(this->mutex_);
++        this->held_ = true;
++        this->in_write_ = false;
++        this->changed_.wait(lock, [this] { return this->in_write_; });
++    }
++    void release() {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        this->held_ = false;
++        this->changed_.notify_all();
++    }
++    bool saw(int entry) const {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        return std::find(this->log_.begin(), this->log_.end(), entry) != this->log_.end();
++    }
++    /// What was logged since the last call.
++    std::vector<int> take_log() {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        return std::exchange(this->log_, {});
++    }
++    std::optional<SendspinStreamEndReason> end_reason() const {
++        const std::lock_guard<std::mutex> lock(this->mutex_);
++        return this->end_reason_;
++    }
++
++    static constexpr int BOUNDARY = -1;
++    static constexpr int END = -2;
++
++private:
++    static constexpr uint32_t QUEUE_FRAMES = SINK_SAMPLE_RATE / 5;    // 200 ms
++    static constexpr uint32_t PERIOD_FRAMES = SINK_SAMPLE_RATE / 200;  // 5 ms
++
++    void play() {
++        while (true) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++            uint32_t frames = 0;
++            {
++                const std::lock_guard<std::mutex> lock(this->mutex_);
++                if (this->stopping_) {
++                    return;
++                }
++                frames = std::min(this->queued_, PERIOD_FRAMES);
++                this->queued_ -= frames;
++                this->changed_.notify_all();
++            }
++            // Outside the lock, so a report can cross a boundary on the sync task.
++            if (frames > 0) {
++                this->player_.notify_audio_played(frames, platform_time_us());
++            }
++        }
++    }
++
++    mutable std::mutex mutex_;
++    std::condition_variable changed_;
++    std::vector<int> log_;
++    std::optional<SendspinStreamEndReason> end_reason_;
++    std::thread::id sync_thread_;
++    PlayerRole& player_;
++    uint32_t queued_{0};
++    uint8_t last_mark_{0};  // Of the latest write that was logged; 0 after a boundary or an end
++    bool held_{false};
++    bool in_write_{false};
++    bool stopping_{false};
++    std::thread audio_thread_;  // Last: it uses the rest
++};
++
++/// A client streaming into a QueueingSink over a stand-in connection, the test thread playing the
++/// protocol task.
++struct SeekClient {
++    SeekClient() : client(make_stand_in_config(0)) {
++        this->client.set_network_provider(&this->network);
++        PlayerRole& player = this->client.add_player(make_pcm_player_config());
++        this->sink = std::make_unique<QueueingSink>(player);
++        player.set_listener(this->sink.get());
++    }
++    ~SeekClient() {
++        this->client.stop();
++        this->sink.reset();
++    }
++    void start() {
++        ASSERT_TRUE(this->client.start());
++        start_stream_on(this->client, make_synced_connection(&this->observation));
++    }
++    PlayerRole::Impl& player() {
++        return *this->client.player_->impl_;
++    }
++    /// Feeds chunks filled with `mark` until one reaches the sink.
++    void play(uint8_t mark) {
++        const ConnectionList connections = ChunkFeeder::snapshot(this->client);
++        pump_until(this->client, [&] {
++            drain_ring_as_protocol_task(*this->player().sync_task->inbound().ring(), connections);
++            feed_marked_chunks(this->player(),
++                               platform_time_us() + SEEDED_SERVER_OFFSET_US + SINK_CHUNK_LEAD_US, 4,
++                               mark);
++            return this->sink->saw(mark);
++        });
++    }
++
++    ConnectionObservation observation;  // Outlives the client
++    TestNetworkProvider network;
++    SendspinClient client;
++    std::unique_ptr<QueueingSink> sink;
++};
++
++// roles/player/v1.md "stream/clear player" discards what the output holds too, so
++// on_stream_boundary() reaches it between the last write from before a seek and the first after it,
++// on the thread that writes, while the output's own thread reports what it played. Two seeks in a
++// row discard the audio between them. A stream's end is no boundary, not even the first after a
++// restart, whose clears count on from the run before, or after a clear no stream was there for.
++TEST(ClientLifecycle, ASeekReachesTheOutputBetweenTheAudioOnEitherSide) {
++    constexpr int BOUNDARY = QueueingSink::BOUNDARY;
++    SeekClient seek;
++    ASSERT_NO_FATAL_FAILURE(seek.start());
++    seek.play(1);
++    EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{1}));
++
++    for (const uint8_t mark : {2, 4, 6}) {
++        SCOPED_TRACE("seek to chunks marked " + std::to_string(mark));
++        seek.player().handle_stream_clear();
++        seek.play(mark);
++        EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{BOUNDARY, mark}));
++    }
++
++    seek.sink->hold_in_write();
++    seek.player().handle_stream_clear();
++    feed_marked_chunks(seek.player(),
++                       platform_time_us() + SEEDED_SERVER_OFFSET_US + SINK_CHUNK_LEAD_US, 4, 7);
++    seek.player().handle_stream_clear();
++    seek.sink->release();
++    seek.play(8);
++    EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{BOUNDARY, 8}));
++
++    seek.client.stop();
++    EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{QueueingSink::END}));
++
++    ASSERT_NO_FATAL_FAILURE(seek.start());
++    seek.play(9);
++    seek.player().handle_stream_end();
++    pump_until(seek.client, [&] { return seek.sink->saw(QueueingSink::END); });
++    EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{9, QueueingSink::END}));
++    EXPECT_EQ(seek.sink->end_reason(), SendspinStreamEndReason::NATURAL);
++
++    // A clear after the end belongs to no stream, the next one included.
++    seek.player().handle_stream_clear();
++    start_stream_on(seek.client, make_synced_connection(&seek.observation));
++    seek.play(10);
++    seek.player().handle_stream_end();
++    pump_until(seek.client, [&] { return seek.sink->saw(QueueingSink::END); });
++    EXPECT_EQ(seek.sink->take_log(), (std::vector<int>{10, QueueingSink::END}));
++}
++
++// A stream/end behind a stream/clear can overtake it: the sync task, inside a write when both
++// arrive, leaves the stream without handling the seek. The output still hears of the seek, ahead of
++// the end, or it would play out the audio from before the seek as the stream's tail.
++TEST(ClientLifecycle, ASeekOvertakenByTheStreamEndStillReachesTheOutput) {
++    struct Row {
++        const char* name;
++        bool seek;
++        std::vector<int> log;
++    };
++    const Row rows[] = {
++        {"Control: the end alone", false, {QueueingSink::END}},
++        {"a seek and the end", true, {QueueingSink::BOUNDARY, QueueingSink::END}},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        SeekClient seek;
++        ASSERT_NO_FATAL_FAILURE(seek.start());
++        seek.play(1);
++        seek.sink->hold_in_write();
++        (void)seek.sink->take_log();
++        if (row.seek) {
++            seek.player().handle_stream_clear();
++        }
++        seek.player().handle_stream_end();
++        seek.sink->release();
++        pump_until(seek.client, [&] { return seek.sink->saw(QueueingSink::END); });
++
++        EXPECT_EQ(seek.sink->take_log(), row.log);
++        EXPECT_EQ(seek.sink->end_reason(), SendspinStreamEndReason::NATURAL);
++    }
++}
++
++// A seek and the role's removal right behind it can both reach a stream that still waits for its
++// start: the sync task sees the end first and leaves, and the removal recalls the seek's marker, so
++// the seek is never applied. It is over with its stream: the next one, in which nobody seeks, ends
++// without a boundary, which would drop the tail of its audio. When the task sees the seek first
++// instead, it can take the next stream's header while the end is still to be handled, and that end
++// is not the next stream's: it runs all the same. What the task sees first is up to the scheduler,
++// so the test takes many rounds, with no audio in them to keep them short. The wait for the taken
++// header is a private read: nothing the listener observes tells when the task waits for the start.
++TEST(ClientLifecycle, ASeekOfAStreamThatNeverStartedIsNoBoundaryInTheNext) {
++    constexpr int ROUNDS = 200;
++    SeekClient seek;
++    ASSERT_NO_FATAL_FAILURE(seek.start());
++    PlayerRole::Impl& player = seek.player();
++    seek.play(1);
++    player.handle_stream_end();
++    pump_until(seek.client, [&] { return seek.sink->saw(QueueingSink::END); });
++    (void)seek.sink->take_log();
++    const ConnectionList connections = ChunkFeeder::snapshot(seek.client);
++
++    for (int round = 0; round < ROUNDS; ++round) {
++        SCOPED_TRACE("round " + std::to_string(round));
++        drain_ring_as_protocol_task(*player.sync_task->inbound().ring(), connections);
++        player.handle_stream_start({pcm_stream_params()});
++        while (!player.sync_task->inbound().items().is_empty()) {
++            std::this_thread::yield();
++        }
++        player.handle_stream_clear();
++        player.cleanup_removed_role();
++
++        player.handle_stream_start({pcm_stream_params()});
++        pump_until(seek.client, [&] { return player.sync_task->is_running(); });
++        player.handle_stream_end();
++        pump_until(seek.client, [&] { return seek.sink->saw(QueueingSink::END); });
++        ASSERT_EQ(seek.sink->take_log(), std::vector<int>{QueueingSink::END});
++    }
++}
++
+ // A stream's connection dropped mid-stream carries exactly one client/goodbye on its wire and
+ // is freed on the protocol task (here the test thread, which plays it), never on the sync task's:
+ // the sync task holds no connection reference of its own. One that did would keep the connection
+diff --git a/tests/test_player_role.cpp b/tests/test_player_role.cpp
+index 690070f3363fd7d6bdcf8028abeeb3189275a6e1..9971f528b216fd6b50e39859c5f676dd77497741 100644
+--- a/tests/test_player_role.cpp
++++ b/tests/test_player_role.cpp
+@@ -53,6 +53,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <deque>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -2795,3 +2796,377 @@ TEST(PlayerStreamClearFrom, TheFirstChunkFromTheCutIsAlignedTightly) {
+             << "the cut stays pending until a chunk reaches it, and only that long";
+     }
+ }
++
++// ============================================================================
++// Seek boundary: on_stream_boundary() and the frames the output dropped at it
++// ============================================================================
++
++namespace {
++
++/// A sink that records each boundary and drops `drops` frames at it, running `during` inside.
++struct BoundarySink : RecordingSink {
++    uint32_t on_stream_boundary(uint32_t token) override {
++        this->tokens.push_back(token);
++        if (this->during) {
++            this->during();
++        }
++        return this->drops;
++    }
++
++    std::vector<uint32_t> tokens;
++    std::function<void()> during;
++    uint32_t drops{0};
++};
++
++/// A CutFixture whose sink takes boundaries, its stream ACTIVE (event_flags_'s TASK_RUNNING, which
++/// the sync thread sets) unless a test clears that.
++struct BoundaryFixture : CutFixture {
++    BoundaryFixture() {
++        this->impl->listener = &this->boundaries;
++        this->task.event_flags_.set(TASK_RUNNING);
++    }
++    // The command checks at the head of the sync thread's inner loop.
++    void check_commands() {
++        if ((this->task.event_flags_.get() & COMMAND_STREAM_CLEAR) != 0) {
++            this->task.discard_to_clear_marker(this->context);
++        }
++        if ((this->task.event_flags_.get() & COMMAND_STREAM_CUT) != 0) {
++            SyncTaskState state = SyncTaskState::LOAD_CHUNK;
++            this->task.apply_stream_cut(this->context, state);
++        }
++    }
++
++    BoundarySink boundaries;
++};
++
++}  // namespace
++
++// messaging.md "stream/clear": a seek discards everything buffered, the output's own queue
++// included, so the output is told of it, once per seek and with a token of its own. A stream/clear
++// with from_timestamp keeps the audio before its cut and is not a boundary. A seek is one boundary
++// however the sync thread meets it: by the flag, by the marker at the head of the list, or by the
++// flag while the marker is still on its way; two that arrive together are one, and discard the
++// audio up to the later. Nothing of a stream still waiting for its start was written, so a seek
++// there is none, and one whose stream is over is not reported in the next. Reaches SyncTask's
++// signal_stream_clear(), discard_to_clear_marker(), wait_for_codec_header(), decode_chunk(),
++// cross_stream_boundary(), ended_clear_count_ and event_flags_, the steps and flags of the sync
++// thread, which does not run.
++TEST(PlayerStreamBoundary, BoundaryFiresOnFullClearOnly) {
++    struct Row {
++        const char* name;
++        std::function<void(BoundaryFixture&)> act;
++        size_t boundaries;
++        size_t chunks_left;
++    };
++    const Row rows[] = {
++        {"Control: no clear", [](BoundaryFixture& f) { f.check_commands(); }, 0, 1},
++        {"a stream/clear",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear();
++             f.check_commands();
++         },
++         1, 0},
++        {"a stream/clear from a timestamp",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear_from(200);
++             f.check_commands();
++         },
++         0, 1},
++        {"two together",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear();
++             f.receive(300);
++             f.impl->handle_stream_clear();
++             f.check_commands();
++             f.check_commands();
++         },
++         1, 0},
++        {"one after the other",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear();
++             f.check_commands();
++             f.receive(300);
++             f.impl->handle_stream_clear();
++             f.check_commands();
++         },
++         2, 0},
++        {"the marker met before the flag",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear();
++             f.task.inbound().return_item(f.task.take_item(0));  // The chunk ahead of the marker
++             f.context.encoded_item = f.task.take_item(0);
++             EXPECT_EQ(f.task.decode_chunk(f.context), DecodeResult::SKIPPED);
++             f.receive(300);
++             f.check_commands();
++         },
++         1, 1},
++        {"a second one met by the first one's marker",
++         [](BoundaryFixture& f) {
++             f.impl->handle_stream_clear();
++             f.receive(300);
++             f.impl->handle_stream_clear();
++             f.receive(400);
++             f.task.inbound().return_item(f.task.take_item(0));
++             f.context.encoded_item = f.task.take_item(0);
++             EXPECT_EQ(f.task.decode_chunk(f.context), DecodeResult::SKIPPED);
++             f.check_commands();
++         },
++         1, 1},
++        {"while the stream waits for its start",
++         [](BoundaryFixture& f) {
++             f.task.event_flags_.clear(TASK_RUNNING);
++             f.impl->handle_stream_clear();
++             f.check_commands();
++             f.task.event_flags_.set(TASK_RUNNING);
++             f.check_commands();
++         },
++         0, 0},
++        {"left behind by a stream that ended, before the next stream's end",
++         [](BoundaryFixture& f) {
++             // IDLE clears the flag on entry and takes the marker on the way to the next header.
++             f.task.event_flags_.clear(TASK_RUNNING);
++             f.impl->handle_stream_clear();
++             f.task.event_flags_.clear(COMMAND_STREAM_CLEAR);
++             f.impl->handle_stream_start({pcm_stream(44100, 2, 16)});
++             ASSERT_TRUE(f.task.wait_for_codec_header(f.context));
++             f.task.event_flags_.set(TASK_RUNNING);
++             EXPECT_EQ(f.task.decode_chunk(f.context), DecodeResult::SUCCESS);
++             f.impl->handle_stream_end();
++             f.task.cross_stream_boundary(f.context, f.task.ended_clear_count_.load());
++         },
++         0, 0},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        BoundaryFixture f;
++        ASSERT_FALSE(testing::Test::HasFatalFailure());
++        f.receive(100);
++
++        row.act(f);
++
++        EXPECT_EQ(f.boundaries.tokens.size(), row.boundaries);
++        if (f.boundaries.tokens.size() == 2) {
++            EXPECT_NE(f.boundaries.tokens[0], f.boundaries.tokens[1]);
++        }
++        EXPECT_EQ(f.task.event_flags_.get() & COMMAND_STREAM_CLEAR, 0U);
++        EXPECT_EQ(take_all(*f.impl).size(), row.chunks_left);
++    }
++}
++
++// The flag of a seek goes up before its marker is on the list, so the sync thread can apply the
++// seek first and meet the marker later: still one boundary. Reaches SyncTask's
++// signal_stream_clear() for the first half of handle_stream_clear().
++TEST(PlayerStreamBoundary, AMarkerThatFollowsItsAppliedClearIsNoSecondBoundary) {
++    BoundaryFixture f;
++    ASSERT_FALSE(testing::Test::HasFatalFailure());
++    const uint32_t token = f.task.signal_stream_clear();
++    f.check_commands();
++    ASSERT_EQ(f.boundaries.tokens, std::vector<uint32_t>{token});
++
++    ASSERT_TRUE(f.task.inbound().hand_local(nullptr, 0,
++                                            {.data_len = 0,
++                                             .serial = static_cast<uint16_t>(token),
++                                             .type = CHUNK_TYPE_STREAM_CLEAR_MARKER,
++                                             .data_offset = 0},
++                                            f.impl->cleanup_generation.load()));
++    f.context.encoded_item = f.task.take_item(0);
++    ASSERT_NE(f.context.encoded_item, nullptr);
++    EXPECT_EQ(f.task.decode_chunk(f.context), DecodeResult::SKIPPED);
++    EXPECT_EQ(f.boundaries.tokens.size(), 1U);
++}
++
++namespace {
++
++// The frames the output drops at a seek never play, so the playtime estimate moves back by exactly
++// their duration: the next write is placed where the audio still playing ends. The sink here plays
++// without a gap, its first frame at START_US, so where that is follows from the frames it kept. The
++// estimate holds through the reports after the seek too, and the drift it learned is not disturbed,
++// which a report invented for the dropped frames would do. A sink left without audio can play all that
++// follows later, by silence of its own: the first report tells, and none of it passes for jitter or
++// drift. All of it holds just as well for frames dropped with no seek, which notify_audio_dropped()
++// reports. Reaches SyncTask's track_sent_audio() and process_playback_progress(), the steps that
++// count a write and a report.
++void check_dropped_frames_are_booked_out(bool at_a_seek) {
++    constexpr uint32_t RATE = 48000;
++    constexpr uint32_t FAST_RATE = 96000;
++    constexpr size_t FRAME_BYTES = 2;       // 16-bit mono
++    constexpr uint32_t BLOCK_FRAMES = 480;  // 10 ms at RATE
++    constexpr int64_t BLOCK_US = 10'000;
++    constexpr int64_t START_US = 1'000'000'000;
++    constexpr int64_t MAX_ERROR_US = 25;
++    struct Row {
++        const char* name;
++        uint32_t queued_blocks;       // Written and not reported when the seek comes
++        uint32_t fast_frames;         // Written after them at FAST_RATE
++        uint32_t reported_in_callback;  // Of the oldest, reported from on_stream_boundary()
++        uint32_t drops;               // What the callback returns
++        int64_t left_us;              // Of the queued audio, what still plays
++        int64_t later_us{0};          // How much later the sink plays what follows
++    };
++    const Row rows[] = {
++        {"Control: the output drops nothing", 20, 0, 0, 0, 200'000},
++        {"128 ms dropped", 20, 0, 0, 6144, 72'000},
++        {"10 ms dropped, less than a report's jitter may be", 20, 0, 0, 480, 190'000},
++        {"4 ms dropped, less than an error the reports average out", 20, 0, 0, 192, 196'000},
++        {"everything queued dropped", 20, 0, 0, 9600, 0},
++        {"everything dropped, and 1 ms of silence", 20, 0, 0, 9600, 0, 1'000},
++        {"everything dropped, and 4 ms of silence", 20, 0, 0, 9600, 0, 4'000},
++        {"everything dropped, and 15 ms of silence", 20, 0, 0, 9600, 0, 15'000},
++        {"more dropped than is queued", 20, 0, 0, 14400, 0},
++        {"nothing queued, frames dropped", 0, 0, 0, 480, 0},
++        {"a report from the callback, the rest dropped", 20, 0, 480, 9120, 0},
++        {"a report from the callback, part of the rest dropped", 20, 0, 480, 6144, 62'000},
++        {"the audio after a rate change dropped", 10, 4800, 0, 4800, 100'000},
++        {"the audio after a rate change and some before it dropped", 10, 4800, 0, 5760, 80'000},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        auto impl = make_impl();
++        BoundarySink sink;
++        impl->listener = &sink;
++        SyncTask& task = *impl->sync_task;
++        SyncContext context;
++        start_context(task, context);
++        impl->handle_stream_start({pcm_stream(RATE, 1, 16)});
++        ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
++        task.event_flags_.set(TASK_RUNNING);
++
++        int64_t played_us = 0;  // Reported played so far
++        const auto write = [&](uint32_t frames) {
++            task.track_sent_audio(context, frames * FRAME_BYTES);
++        };
++        const auto report = [&](uint32_t frames) {
++            played_us += static_cast<int64_t>(frames) * 1'000'000 / RATE;
++            task.notify_audio_played(frames, START_US + played_us);
++        };
++        // Two seconds in step, so the estimate has settled.
++        for (int i = 0; i < 200; ++i) {
++            write(BLOCK_FRAMES);
++            report(BLOCK_FRAMES);
++            task.process_playback_progress(context);
++        }
++        for (uint32_t i = 0; i < row.queued_blocks; ++i) {
++            write(BLOCK_FRAMES);
++        }
++        if (row.fast_frames > 0) {
++            impl->handle_stream_start({pcm_stream(FAST_RATE, 1, 16)});
++            ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
++            write(row.fast_frames);
++        }
++
++        sink.drops = row.drops;
++        sink.during = [&] {
++            if (row.reported_in_callback > 0) {
++                report(row.reported_in_callback);
++            }
++        };
++        if (at_a_seek) {
++            impl->handle_stream_clear();
++            task.discard_to_clear_marker(context);
++        } else {
++            sink.during();
++            task.notify_audio_dropped(row.drops);
++        }
++        task.process_playback_progress(context);
++
++        ASSERT_EQ(sink.tokens.size(), at_a_seek ? 1U : 0U);
++        EXPECT_NEAR(static_cast<double>(context.new_audio_client_playtime),
++                    static_cast<double>(START_US + played_us + row.left_us), MAX_ERROR_US);
++        EXPECT_EQ(context.queued_audio.duration_us(), row.left_us);
++
++        // The sink plays on: what it kept, then the audio after the seek.
++        played_us += row.later_us;
++        impl->handle_stream_start({pcm_stream(RATE, 1, 16)});
++        ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
++        write(BLOCK_FRAMES);
++        report(static_cast<uint32_t>(row.left_us * RATE / 1'000'000));
++        task.process_playback_progress(context);
++        for (int i = 0; i < 100; ++i) {
++            write(BLOCK_FRAMES);
++            report(BLOCK_FRAMES);
++            task.process_playback_progress(context);
++            ASSERT_NEAR(static_cast<double>(context.new_audio_client_playtime),
++                        static_cast<double>(START_US + played_us + BLOCK_US), MAX_ERROR_US)
++                << "block " << i;
++        }
++        EXPECT_NEAR(context.sink_clock.drift_ppm(), 0.0, 0.1);
++    }
++}
++
++}  // namespace
++
++TEST(PlayerStreamBoundary, FramesDiscardedAtABoundaryAreBookedOut) {
++    check_dropped_frames_are_booked_out(true);
++}
++
++TEST(PlayerAudioDropped, FramesDroppedWithoutASeekAreBookedOut) {
++    check_dropped_frames_are_booked_out(false);
++}
++
++// An output drops frames and goes on, all before the sync task looks: the drop, the writes after it
++// and the reports of those are one update. Reaches SyncTask's track_sent_audio() and
++// process_playback_progress().
++TEST(PlayerAudioDropped, ADropCountsWithTheReportsAroundIt) {
++    constexpr uint32_t RATE = 48000;
++    constexpr size_t FRAME_BYTES = 2;       // 16-bit mono
++    constexpr uint32_t BLOCK_FRAMES = 480;  // 10 ms
++    constexpr int64_t START_US = 1'000'000'000;
++    auto impl = make_impl();
++    SyncTask& task = *impl->sync_task;
++    SyncContext context;
++    start_context(task, context);
++    impl->handle_stream_start({pcm_stream(RATE, 1, 16)});
++    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));
++    task.track_sent_audio(context, 10 * BLOCK_FRAMES * FRAME_BYTES);
++
++    task.notify_audio_played(BLOCK_FRAMES, START_US + 10'000);
++    task.notify_audio_dropped(5 * BLOCK_FRAMES);
++    task.notify_audio_dropped(2 * BLOCK_FRAMES);
++    task.notify_audio_played(BLOCK_FRAMES, START_US + 20'000);
++    task.process_playback_progress(context);
++
++    EXPECT_EQ(context.queued_audio.frames(), BLOCK_FRAMES);
++    EXPECT_NEAR(static_cast<double>(context.new_audio_client_playtime),
++                static_cast<double>(START_US + 30'000), 1.0);
++}
++
++namespace {
++
++// Priming ends with the sink's first report of played audio, which starts the extra startup
++// silence. Dropping the priming silence already written is no such report, at a seek or without
++// one. Reaches SyncTask's send_pending_silence() and SyncContext's initial_decode.
++void check_dropped_frames_leave_priming_unfinished(bool at_a_seek) {
++    BoundaryFixture f;
++    ASSERT_FALSE(testing::Test::HasFatalFailure());
++    f.context.initial_decode = true;
++    f.context.silence_remaining = 4 * 441;  // 10 ms
++    while (f.context.silence_remaining > 0) {
++        f.task.send_pending_silence(f.context);
++    }
++    ASSERT_EQ(f.context.queued_audio.frames(), 441U);
++    const int64_t playtime_before = f.context.new_audio_client_playtime;
++
++    if (at_a_seek) {
++        f.boundaries.drops = 441;
++        f.impl->handle_stream_clear();
++        f.check_commands();
++    } else {
++        f.task.notify_audio_dropped(441);
++    }
++    f.task.process_playback_progress(f.context);
++
++    EXPECT_EQ(f.context.queued_audio.frames(), 0U);
++    EXPECT_NEAR(static_cast<double>(f.context.new_audio_client_playtime),
++                static_cast<double>(playtime_before - 10'000), 1.0);
++    EXPECT_TRUE(f.context.initial_decode);
++}
++
++}  // namespace
++
++TEST(PlayerStreamBoundary, FramesDroppedWhilePrimingLeaveItUnfinished) {
++    check_dropped_frames_leave_priming_unfinished(true);
++}
++
++TEST(PlayerAudioDropped, FramesDroppedWhilePrimingLeaveItUnfinished) {
++    check_dropped_frames_leave_priming_unfinished(false);
++}
+diff --git a/tools/stack_usage/README.md b/tools/stack_usage/README.md
+index 2b7083948aae28461352beb8d48308621c0a6a6f..0722fbb4314d4850c3657e1eb007d00ee9092d4f 100644
+--- a/tools/stack_usage/README.md
++++ b/tools/stack_usage/README.md
+@@ -190,8 +190,8 @@ Notes per task:
+   covers it anyway: 6,816 + 384 = 7,200, rounded up to 7,680. The reachable chain alone needs
+   6,256 + 384 = 6,640.
+ - sync task: the larger of micro-opus's fixed- and floating-point builds. 5,152 + 384 = 5,536. The
+-  listener's `on_audio_output()` runs on this task and is not counted; the rest of the stack, 656
+-  bytes, is for it.
++  listener's `on_audio_output()` and `on_stream_boundary()` run on this task and are not counted;
++  the rest of the stack, 656 bytes, is for whichever of them needs more.
+ - source, PCM: the task sends nothing itself and logs nothing. 1,264 + 384 = 1,648,
+   rounded up.
+ - source, Opus: the larger of micro-opus's fixed- and floating-point builds. In floating point the
+@@ -221,5 +221,5 @@ the interruptee's base save area and nested-function space; `XT_CP_SIZE` 96), an
+ fixed costs outside any frame (`vPortTaskWrapper`'s 32 under `FREERTOS_TASK_FUNCTION_WRAPPER`, the
+ 16-byte overflow canary, 16 of thread-local storage, up to 15 of save-area alignment). The sum is
+ rounded up to a 512-byte multiple, whose remainder is the only slack. `SYNC_TASK_STACK_SIZE` is not
+-rounded to its bound: it leaves room for the listener's `on_audio_output()`, as the artwork and
+-visualizer stacks do for their listeners' callbacks.
++rounded to its bound: it leaves room for the listener's `on_audio_output()` and
++`on_stream_boundary()`, as the artwork and visualizer stacks do for their listeners' callbacks.

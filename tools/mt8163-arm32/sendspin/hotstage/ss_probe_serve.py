@@ -205,7 +205,7 @@ async def main():
                                  pairing_attempt=attempt if index == 0 else None)
         cid = await asyncio.wait_for(added.get(), max(0.1, deadline - time.monotonic()))
         if attempt is None or index > 0:
-            await server.trust_unpaired(cid)
+            await server.approve_unpaired(cid)
         ids.append(cid)
         print('client', index, cid[:12],
               'paired by token' if attempt and index == 0 else 'trusted', flush=True)

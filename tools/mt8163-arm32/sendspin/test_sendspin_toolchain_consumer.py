@@ -62,7 +62,7 @@ VERIFIER_PATH = PRODUCT_ROOT / "build/ci/armhf_toolchain.py" if PRODUCT_ROOT els
 # No hardcoded host path: the provisioned pinned-source archive dir comes from
 # SENDSPIN_ARCHIVE_DIR; when it is absent the source-consuming tests skip (they
 # never fabricate a real-source stage).
-_SENDSPIN_ARCHIVE_NAME = "sendspin-cpp-8cdd4b38d029f3ef754756d494e0b53c42b81d75.tar.gz"
+_SENDSPIN_ARCHIVE_NAME = "sendspin-cpp-c54293b2a069764f95c891d8bd13176f824b1c48.tar.gz"
 _env_archive = os.environ.get("SENDSPIN_ARCHIVE_DIR", "").strip()
 REAL_SENDSPIN_ARCHIVE_DIR = (
     Path(_env_archive) if _env_archive else Path("/nonexistent/sendspin-archives"))
@@ -210,6 +210,7 @@ def _load_verifier():
         spec = importlib.util.spec_from_file_location("platform_fixture_armhf_toolchain",
                                                       VERIFIER_PATH)
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module  # its dataclasses look their module up there
         spec.loader.exec_module(module)
         _LOADED["module"] = module
     return _LOADED["module"]

@@ -6,6 +6,12 @@ under the **reviewed mDNS runtime closure**. Compile-input provenance and the
 runtime symbol closure are deliberately separate; neither is conflated with the
 future daemon.
 
+## SDK patches
+
+Each file in `patches/` is the full diff of one commit in a series on top of the
+pinned sendspin-cpp commit, tests and documentation included; `SOURCE.lock`
+gives their order.
+
 ## Compile input (the ARMHF prefix)
 
 The ARM lane consumes a prefix materialized and verified by the Product

@@ -15,7 +15,8 @@
 #
 # Output: <output-dir>/libreecho-sendspind and
 # <output-dir>/licenses/libreecho-sendspin/ (each source's license text, the
-# static glibc and GCC runtime notices, and COMPONENTS.tsv from SOURCE.lock).
+# notices of code embedded in them, the static glibc and GCC runtime notices,
+# and COMPONENTS.tsv from SOURCE.lock).
 set -euo pipefail
 UI_SOURCE=${1:?usage: build_sendspind.sh <ui-source> <public-deps-root> <output-dir>}
 DEPS=${2:?usage: build_sendspind.sh <ui-source> <public-deps-root> <output-dir>}
@@ -40,9 +41,33 @@ declare -A TREE=(
 for name in "${!TREE[@]}"; do
   [[ -d "${TREE[$name]}" && ! -L "${TREE[$name]}" ]] || fail "missing pinned Sendspin source $name: ${TREE[$name]}"
 done
-# The player relies on the downstream SDK lifecycle patches (typed stream end).
-grep -q 'STREAM_END_NATURAL' "${TREE[sdk]}/src/player_role_impl.h" ||
+# The player relies on the downstream SDK patches.
+sdk_api="${TREE[sdk]}/include/sendspin/player_role.h"
+grep -q 'SendspinStreamEndReason' "$sdk_api" ||
   fail "Sendspin SDK is not patched (0001-stream-end-reason.patch missing)"
+for symbol in on_stream_boundary notify_audio_dropped; do
+  grep -q "$symbol" "$sdk_api" ||
+    fail "Sendspin SDK is not patched (0002-stream-clear-boundary.patch missing: no $symbol)"
+done
+grep -q 'set_required_lead_time_ms' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0003-runtime-required-lead.patch missing)"
+grep -q 'time_burst_min_interval_ms' "${TREE[sdk]}/include/sendspin/config.h" ||
+  fail "Sendspin SDK is not patched (0008-time-burst-min-interval.patch missing)"
+grep -q 'PlayerSyncStats' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0004-sync-stats.patch missing)"
+sdk_sync="${TREE[sdk]}/src/sync_task.cpp"
+grep -q 'gap_step_frames' "$sdk_sync" ||
+  fail "Sendspin SDK is not patched (0009-start-silence.patch missing)"
+grep -q 'wait_for_report' "$sdk_sync" ||
+  fail "Sendspin SDK is not patched (0005-start-alignment.patch missing)"
+grep -qs 'FractionalResampler' "${TREE[sdk]}/src/fractional_resampler.h" ||
+  fail "Sendspin SDK is not patched (0006-fractional-resampler.patch missing)"
+grep -q 'set_soft_sync_method' "$sdk_api" ||
+  fail "Sendspin SDK is not patched (0007-continuous-soft-sync.patch missing)"
+grep -q 'stepped()' "${TREE[sdk]}/src/sink_clock.h" ||
+  fail "Sendspin SDK is not patched (0010-output-latency-steps.patch missing)"
+grep -q 'read_cut_name' "${TREE[sdk]}/src/protocol.cpp" ||
+  fail "Sendspin SDK is not patched (0011-older-servers.patch missing)"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/libreecho-sendspind.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -63,15 +88,15 @@ cmake -S "$UI_SOURCE/src/adapter/sendspin" -B "$work/build" \
   -DCMAKE_TOOLCHAIN_FILE="$work/armhf.cmake" -DCMAKE_BUILD_TYPE=Release \
   -DSENDSPIN_SDK_DIR="${TREE[sdk]}" -DSENDSPIN_ARDUINOJSON_DIR="${TREE[arduinojson]}" \
   -DSENDSPIN_MICRO_FLAC_DIR="${TREE[micro-flac]}" -DSENDSPIN_IXWEBSOCKET_DIR="${TREE[ixwebsocket]}" \
-  -DSENDSPIN_NOISE_C_DIR="${TREE[noise-c]}"
+  -DSENDSPIN_NOISE_C_DIR="${TREE[noise-c]}" -DSENDSPIN_ENABLE_SOURCE=OFF
 cmake --build "$work/build" --target sendspind -j "$JOBS"
 
 mkdir -p "$OUT"
 "${CROSS_PREFIX}strip" -o "$OUT/libreecho-sendspind" "$work/build/sendspind"
 chmod 0755 "$OUT/libreecho-sendspind"
-header=$("${CROSS_PREFIX}readelf" -h "$OUT/libreecho-sendspind")
-programs=$("${CROSS_PREFIX}readelf" -lW "$OUT/libreecho-sendspind")
-dynamic=$("${CROSS_PREFIX}readelf" -dW "$OUT/libreecho-sendspind")
+header=$(LC_ALL=C "${CROSS_PREFIX}readelf" -h "$OUT/libreecho-sendspind")
+programs=$(LC_ALL=C "${CROSS_PREFIX}readelf" -lW "$OUT/libreecho-sendspind")
+dynamic=$(LC_ALL=C "${CROSS_PREFIX}readelf" -dW "$OUT/libreecho-sendspind")
 grep -q 'Machine:[[:space:]]*ARM' <<<"$header" || fail "sendspind is not an ARM executable"
 grep -q 'Type:[[:space:]]*EXEC' <<<"$header" || fail "sendspind is not a static executable"
 ! grep -q 'INTERP' <<<"$programs" || fail "sendspind requests a dynamic loader"
@@ -90,6 +115,30 @@ for name in "${!TREE[@]}"; do
   done
   [[ "$found" == 1 ]] || fail "no license text in Sendspin source $name"
 done
+# Code by other authors that a dependency embeds: its terms are in the source
+# files, not in the dependency's own LICENSE.
+# IXUuid.cpp has no notice to take: it only names its origin,
+# https://github.com/r-lyeh-archived/sole, whose zlib license asks for the notice
+# in source distributions, not in binary ones.
+install -m 0644 "${TREE[noise-c]}/src/crypto/x25519/x25519-license.txt" "$licenses/noise-c/"
+python3 -B - "${TREE[ixwebsocket]}/ixwebsocket" "$licenses/ixwebsocket/EMBEDDED-NOTICES.txt" \
+  IXBase64.h IXUrlParser.cpp IXUtf8Validator.h IXWebSocketHandshakeKeyGen.h \
+  IXWebSocketPerMessageDeflate.cpp IXWebSocketTransport.cpp <<'PY'
+import pathlib, re, sys
+source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+notices = []
+for name in sys.argv[3:]:
+    # The first comment: one block, or consecutive // lines with blank lines between.
+    match = re.search(r"/\*.*?\*/|(?://[^\n]*\n\n*)+", (source / name).read_text(encoding="utf-8"), re.S)
+    notice = match.group(0).strip() if match else ""
+    if "Copyright" not in notice or not re.search(r"Redistribution|Permission is", notice):
+        sys.exit(f"ERROR: {name} no longer starts with its license notice")
+    notices.append(f"{name}\n\n{notice}\n")
+target.write_text("\n".join(notices), encoding="utf-8")
+PY
+# micro-flac names Nayuki's Simple FLAC as its basis but does not carry its
+# notice; the text is the header of SimpleDecodeFlacToWav.java there.
+install -m 0644 "$NOTICES/Nayuki-Simple-FLAC-MIT.txt" "$licenses/micro-flac/EMBEDDED-NOTICES.txt"
 install -m 0644 "$NOTICES/glibc-copyright" "$licenses/glibc-copyright"
 install -m 0644 "$NOTICES/gcc-runtime-copyright" "$licenses/gcc-runtime-copyright"
 python3 -B - "$HERE/SOURCE.lock" "$licenses/COMPONENTS.tsv" <<'PY'

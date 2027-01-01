@@ -1,60 +1,194 @@
-diff -ruN a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index d0c7f7a6be6098e37cde8f3243b50df69a9ed4bf..2aeb00bb2f89d2420c902480adad3b3910f90d79 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -1263,6 +1263,10 @@ player.set_output_delay_adjustable(true);
+ // (e.g. line out to an amplifier): client state omits its value and the server's command is ignored.
+ player.set_volume_adjustable(false);
+ player.set_mute_adjustable(false);
++
++// Startup lead the server is asked for, when it depends on the output's state: less once the
++// amplifier is already on. 0 goes back to PlayerRoleConfig::required_lead_time_ms.
++player.set_required_lead_time_ms(200);
+ ```
+ 
+ ## External Sources
+@@ -1587,7 +1591,7 @@ Configuration passed to `client.add_player()`.
+ | `fixed_delay_us` | `int32_t` | `0` | Fixed platform-level delay offset in microseconds (e.g., a known I2S pipeline delay). Applied on top of the user-adjustable output delay. |
+ | `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. A value over 5000 is clamped to 5000, as `update_output_delay()` does. |
+ | `extra_startup_silence_ms` | `uint16_t` | `50` | Extra silence inserted at stream start, after the first playback notification and before the first decoded chunk reaches the sink. Added on top of the initial-sync priming silence to give the decode pipeline more slack to stay ahead of the sink, preventing the initial-playback stutter caused by the decoder briefly falling behind. Larger values trade a longer startup delay for more underflow protection; set to `0` to disable. |
+-| `required_lead_time_ms` | `std::optional<uint16_t>` | unset (`150` with the default startup silence) | Startup lead in milliseconds reported to the server as `required_lead_time_ms`, measured from the server's transmission of a `stream/start` or `stream/clear` to the playback timestamp of the first chunk that can be played in full. Unset reports what the pipeline itself spends: the sync task's 25 ms priming silence, the configured `extra_startup_silence_ms`, and a 75 ms allowance for codec init, the first decode and the audio backend. Set it for an output with more startup latency than that allowance; a value below what the pipeline spends is raised to it. The server treats it as a hint and may give less lead, except for a `stream/clear` with `from_timestamp`. While a stream runs it must also cover the audio the output buffers past `on_audio_output()`, which such a clear cannot recall (roles/player/v1.md "Timing parameters"). |
++| `required_lead_time_ms` | `std::optional<uint16_t>` | unset (`150` with the default startup silence) | Startup lead in milliseconds reported to the server as `required_lead_time_ms`, measured from the server's transmission of a `stream/start` or `stream/clear` to the playback timestamp of the first chunk that can be played in full. Unset reports what the pipeline itself spends: the sync task's 25 ms priming silence, the configured `extra_startup_silence_ms`, and a 75 ms allowance for codec init, the first decode and the audio backend. Set it for an output with more startup latency than that allowance; a value below what the pipeline spends is raised to it. The server treats it as a hint and may give less lead, except for a `stream/clear` with `from_timestamp`. While a stream runs it must also cover the audio the output buffers past `on_audio_output()`, which such a clear cannot recall (roles/player/v1.md "Timing parameters"). `PlayerRole::set_required_lead_time_ms()` changes it while the client runs. |
+ | `min_buffer_ms` | `uint16_t` | `500` | Ongoing buffer duration in milliseconds reported to the server as `min_buffer_ms`: how much audio the player wants held ahead of playback during a stream to absorb network jitter and decode timing variance. Mostly relevant for live streams. The audio it represents must fit `audio_buffer_capacity` at the highest-bitrate entry in `audio_formats`. At most 5000 (roles/player/v1.md "client/state player object"); `start()` fails and logs over it. |
+ | `psram_stack` | `bool` | `false` | Allocate sync/decode task stack in PSRAM (ESP-IDF only) |
+ | `priority` | `unsigned` | `6` | FreeRTOS priority for the sync/decode task (ESP-IDF only). The default value, `6`, is one above the default `httpd_priority` (`5`). If you customize priorities, keep this above `httpd_priority` so the HTTP server task cannot starve the decoder during the initial burst of encoded audio that fills the buffer at stream start. |
+diff --git a/include/sendspin/config.h b/include/sendspin/config.h
+index 26468e85347c04e3a0ada29e44cde26abddafa54..f95b30789db74a3c77920d704cc1e08089ff840d 100644
+--- a/include/sendspin/config.h
++++ b/include/sendspin/config.h
+@@ -475,7 +475,7 @@ struct PlayerRoleConfig {
+     /// Unset reports `pipeline_lead_time_ms(extra_startup_silence_ms)`, so raising the startup
+     /// silence raises the lead the server gives. Set it to cover an output whose own startup
+     /// latency the allowance above does not reach. This library reports a configured or derived
+-    /// value, not a measured one.
++    /// value, not a measured one; PlayerRole::set_required_lead_time_ms() changes it at runtime.
+     std::optional<uint16_t> required_lead_time_ms{};
+ 
+     /// @brief Default ongoing buffer requested from the server. Sized to ride out the
+diff --git a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+index 731ef87b795fd98212b26bf17d2efd52ed3f3b90..ab431b29776fc1479cb49f607b717fcebb4684d6 100644
 --- a/include/sendspin/player_role.h
 +++ b/include/sendspin/player_role.h
-@@ -262,6 +262,15 @@
-     /// @param adjustable true if the delay can be adjusted at runtime
-     void set_output_delay_adjustable(bool adjustable);
+@@ -262,6 +262,16 @@ public:
+     /// @param adjustable true if the server may set the mute state
+     void set_mute_adjustable(bool adjustable);
  
-+    /// @brief Changes the startup lead reported as `required_lead_time_ms`. Main loop only.
++    /// @brief Changes the startup lead reported to the server and publishes client state, unless
++    /// `lead_ms` is the value last set. Main loop only.
 +    ///
-+    /// Overrides PlayerRoleConfig::required_lead_time_ms at runtime (0 restores the configured
-+    /// value) and republishes client/state, so the server schedules the next stream start or
-+    /// post-clear chunk with it. The pipeline floor still applies. For outputs whose startup
-+    /// cost depends on state, e.g. a short lead while the output is already running.
-+    /// @param lead_ms the lead in milliseconds, or 0 for the configured value
++    /// Replaces PlayerRoleConfig::required_lead_time_ms, for an output whose startup cost changes
++    /// while the client runs, such as one that is quicker to start once it is powered up. As there,
++    /// a value below what the pipeline spends is raised to it. The value stays across streams,
++    /// connections and stop().
++    /// @param lead_ms Lead in milliseconds; 0 goes back to the configured one
 +    void set_required_lead_time_ms(uint16_t lead_ms);
 +
      // ========================================
      // Queries
      // ========================================
-diff -ruN a/src/player_role.cpp b/src/player_role.cpp
+diff --git a/src/player_role.cpp b/src/player_role.cpp
+index 2356e579cd3d7bc7da7f1b8fc3203525fef33615..268b3e35766641867add65db2b6603457d3fe42d 100644
 --- a/src/player_role.cpp
 +++ b/src/player_role.cpp
-@@ -185,6 +185,14 @@
-     this->impl_->update_output_delay(delay_ms);
+@@ -237,6 +237,14 @@ void PlayerRole::set_mute_adjustable(bool adjustable) {
+     this->impl_->client->publish_state();
  }
  
 +void PlayerRole::set_required_lead_time_ms(uint16_t lead_ms) {
-+    if (this->impl_->required_lead_override_ms.exchange(lead_ms, std::memory_order_relaxed) ==
-+        lead_ms) {
++    if (this->impl_->runtime_lead_time_ms == lead_ms) {
 +        return;
 +    }
++    this->impl_->runtime_lead_time_ms = lead_ms;
 +    this->impl_->client->publish_state();
 +}
 +
- void PlayerRole::set_output_delay_adjustable(bool adjustable) {
-     this->impl_->output_delay_adjustable.store(adjustable, std::memory_order_relaxed);
-     this->impl_->client->publish_state();
-@@ -308,8 +316,9 @@
+ std::optional<PlayerStreamInfo> PlayerRole::stream_info() const {
+     if (!this->impl_->stream_active) {
+         return std::nullopt;
+@@ -372,10 +380,13 @@ void PlayerRole::Impl::build_state_fields(ClientStateMessage& msg) const {
+     player_state.output_delay_ms =
+         adjustable ? this->output_delay_ms.load(std::memory_order_relaxed) : 0;
      // Never below what the pipeline itself spends: the server extends lead only toward the
-     // reported number, so a configured value under that floor would truncate the stream start
+-    // reported number, so a configured value under that floor would truncate the stream start
++    // reported number, so a value under that floor would truncate the stream start
      // (roles/player/v1.md "Server Audio Send Constraints").
-+    const uint16_t lead_override = this->required_lead_override_ms.load(std::memory_order_relaxed);
++    const uint16_t lead_time_ms = this->runtime_lead_time_ms != 0
++                                      ? this->runtime_lead_time_ms
++                                      : this->config.required_lead_time_ms.value_or(0);
      player_state.required_lead_time_ms =
 -        std::max(this->config.required_lead_time_ms.value_or(0),
-+        std::max(lead_override != 0 ? lead_override : this->config.required_lead_time_ms.value_or(0),
++        std::max(lead_time_ms,
                   PlayerRoleConfig::pipeline_lead_time_ms(this->config.extra_startup_silence_ms));
      player_state.min_buffer_ms = this->config.min_buffer_ms;
-     // roles/player/v1.md "client/state player object": the commands the server may send.
-diff -ruN a/src/player_role_impl.h b/src/player_role_impl.h
+     // roles/player/v1.md "client/state player object": the commands the server may send. volume
+diff --git a/src/player_role_impl.h b/src/player_role_impl.h
+index 13f9dc33a7fdba6b8dc946bfa226ad76ec82daf6..25fa28d0b0f9bdc7d19a04a27b120b0132b65baf 100644
 --- a/src/player_role_impl.h
 +++ b/src/player_role_impl.h
-@@ -242,6 +242,8 @@
-     // on_stream_end() from firing without a matching on_stream_start()
-     bool stream_active{false};
-     std::atomic<bool> output_delay_adjustable{false};
-+    // Runtime override of config.required_lead_time_ms; 0 = use the configured value.
-+    std::atomic<uint16_t> required_lead_override_ms{0};
-     // Set by the client while it is unavailable; read by handle_binary() on the network thread.
-     std::atomic<bool> discard_audio{false};
-     uint8_t volume{0};
+@@ -217,6 +217,9 @@ struct PlayerRole::Impl : RoleTeardown {
+     /// Written on the main loop (a server or consumer change, load_output_delay()); read there
+     /// and on the sync task (get_effective_output_delay_ms()).
+     std::atomic<uint16_t> output_delay_ms{0};
++    /// What set_required_lead_time_ms() replaced config.required_lead_time_ms with; 0 for the
++    /// configured value. Main loop only.
++    uint16_t runtime_lead_time_ms{0};
+     /// The ordinal of the latest stream whose codec header went to the sync task, one per
+     /// stream/start (see SyncTask::signal_stream_start()). Protocol task only, or the main loop
+     /// in SendspinClient::stop() once the task is joined.
+diff --git a/tests/test_player_role.cpp b/tests/test_player_role.cpp
+index 9971f528b216fd6b50e39859c5f676dd77497741..d74b089de7eb79cbef0329bce07f4b2e54323128 100644
+--- a/tests/test_player_role.cpp
++++ b/tests/test_player_role.cpp
+@@ -2797,6 +2797,82 @@ TEST(PlayerStreamClearFrom, TheFirstChunkFromTheCutIsAlignedTightly) {
+     }
+ }
+ 
++// ============================================================================
++// Required lead time changed at runtime
++// ============================================================================
++
++// roles/player/v1.md "client/state player object": required_lead_time_ms may change at any time, and
++// the server applies the latest. set_required_lead_time_ms() replaces the configured value, under
++// the same floor, and publishes a snapshot only when the value changed; the stream plays on. A
++// value set before start() is in the first snapshot, one set with no connection in the snapshot the
++// next connection is sent. Reaches SendspinClient's protocol_task_, whose thread the test stops so
++// that take_state() shows what the main loop published.
++TEST(PlayerRoleTimingParameters, LeadCanChangeWhileStreaming) {
++    constexpr uint16_t CONFIGURED = 600;
++    enum class When : uint8_t { BEFORE_START, WITHOUT_A_STREAM, STREAMING };
++    struct Row {
++        const char* name;
++        When when;
++        std::vector<uint16_t> leads;
++        std::optional<uint16_t> published;
++    };
++    const Row rows[] = {
++        {"Control: nothing set before start()", When::BEFORE_START, {}, CONFIGURED},
++        {"set before start()", When::BEFORE_START, {900}, 900},
++        {"set with no stream or connection", When::WITHOUT_A_STREAM, {900}, 900},
++        {"raised while streaming", When::STREAMING, {900}, 900},
++        {"lowered while streaming", When::STREAMING, {300}, 300},
++        {"below the pipeline", When::STREAMING, {10}, 150},
++        {"changed twice", When::STREAMING, {900, 300}, 300},
++        {"back to the configured value", When::STREAMING, {900, 0}, CONFIGURED},
++        {"the configured value kept", When::STREAMING, {0}, std::nullopt},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        SendspinClientConfig client_config = make_client_config("player-lead");
++        client_config.server_port = 0;
++        SendspinClient client(std::move(client_config));
++        PlayerRoleConfig player_config = make_player_config();
++        player_config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
++        player_config.required_lead_time_ms = CONFIGURED;
++        PlayerRole& player = client.add_player(std::move(player_config));
++        RecordingSink sink;
++        player.set_listener(&sink);
++        const auto set_leads = [&] {
++            for (const uint16_t lead : row.leads) {
++                player.set_required_lead_time_ms(lead);
++            }
++        };
++
++        if (row.when == When::BEFORE_START) {
++            set_leads();
++        }
++        ASSERT_TRUE(client.start());
++        client.protocol_task_->stop();
++        ClientStateMessage snapshot;
++        if (row.when != When::BEFORE_START) {
++            // start()'s snapshot, unless the task took it before it stopped.
++            (void)client.protocol_task_->take_state(snapshot);
++            if (row.when == When::STREAMING) {
++                player.impl_->handle_stream_start({pcm_stream_params()});
++                client.loop();
++                ASSERT_TRUE(player.stream_info().has_value());
++            }
++            set_leads();
++            snapshot = {};
++            EXPECT_EQ(client.protocol_task_->take_state(snapshot), row.published.has_value());
++        } else {
++            snapshot = client.build_client_state();
++        }
++        if (row.published.has_value()) {
++            ASSERT_TRUE(snapshot.player.has_value());
++            EXPECT_EQ(snapshot.player->required_lead_time_ms, *row.published);
++        }
++        EXPECT_EQ(player.stream_info().has_value(), row.when == When::STREAMING);
++        client.stop();
++    }
++}
++
+ // ============================================================================
+ // Seek boundary: on_stream_boundary() and the frames the output dropped at it
+ // ============================================================================

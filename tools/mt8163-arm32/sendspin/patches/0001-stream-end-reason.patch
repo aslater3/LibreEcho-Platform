@@ -1,563 +1,512 @@
-diff -ruN a/include/sendspin/client.h b/include/sendspin/client.h
---- a/include/sendspin/client.h
-+++ b/include/sendspin/client.h
-@@ -378,7 +378,8 @@
-     ///
-     /// Sends a client/goodbye (reason shutdown) to every peer, waits a short bound for those
-     /// sends to complete, then closes the server and every connection regardless, joins the role
--    /// threads, resets every role, and delivers the roles' clear callbacks (on_stream_end(),
-+    /// threads, resets every role, and delivers the roles' clear callbacks
-+    /// (on_stream_end(SendspinStreamEndReason::DISCONNECTED),
-     /// on_image_clear(), on_metadata_clear(), ...) before returning. A pairing prompt still
-     /// showing is dismissed the same way (on_clear_pairing_code() / on_close_pairing_window()),
-     /// and a pairing record staged by a pair-finalize is persisted first. No-op when stopped.
-diff -ruN a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+diff --git a/docs/integration-guide.md b/docs/integration-guide.md
+index 9e2bc2b86f50820188247efe32fe5caba1838b44..fac6df694e88964bad242be011e36a182876dca7 100644
+--- a/docs/integration-guide.md
++++ b/docs/integration-guide.md
+@@ -325,9 +325,13 @@ struct MyPlayerListener : PlayerRoleListener {
+         my_audio_output.prepare();
+     }
+ 
+-    // Optional: Called when the audio stream ends.
+-    void on_stream_end() override {
+-        my_audio_output.clear();
++    // Optional: Called when the audio stream ends. The output plays out what it holds after the
++    // server's own stream/end, no longer reporting it, and discards it when the role, 'playback' or
++    // the connection is gone.
++    void on_stream_end(SendspinStreamEndReason reason) override {
++        if (reason != SendspinStreamEndReason::NATURAL) {
++            my_audio_output.clear();
++        }
+     }
+ 
+     // Optional: Called when the server changes the volume.
+@@ -351,6 +355,8 @@ Each write carries the format of exactly its bytes: interleaved, little-endian,
+ 
+ A write is always a whole number of frames (`channels * bits_per_sample / 8` bytes), and so must be what the callback returns: the sync task counts played frames from it, and the next write offers the rest of the same bytes. A long chunk reaches the callback over several writes.
+ 
++`on_stream_end()` gives the reason the stream ended: `NATURAL` after the server's `stream/end`, `ROLE_REMOVED` when an activation removed the player role or dropped `playback`, `DISCONNECTED` when the connection is gone or `stop()` ran. An end the server sent keeps `NATURAL` when it drops `playback` right behind it, but a role removal or a lost connection that comes before the callback fired replaces the reason. A listener that treats every end alike can override `on_stream_end()` without the parameter instead, which the default implementation calls. From this callback on, do not pass frames of the ended stream to `notify_audio_played()`, also not those your output still plays out: the library's count ended with the stream, so once the next one runs they count as its own and keep it off its time by their length.
++
+ ### Audio Playback Feedback
+ 
+ Your audio output must report back when audio frames have been played. This feedback drives the library's synchronization. Call `notify_audio_played()` from your audio output callback:
+diff --git a/docs/internals.md b/docs/internals.md
+index 60866218c9ef85843016124ff0ba7f3ab1861c33..a32c36ac4af09f17180a7872a4ff9fc34ab5869c 100644
+--- a/docs/internals.md
++++ b/docs/internals.md
+@@ -189,7 +189,7 @@ Protocol-task work bound for the main loop crosses through the Inbox only, and i
+ 
+ `stream/end` followed by `stream/start` crosses three threads, and a two-way handshake keeps them in order. Every `stream/start` the player serves gets the next stream ordinal (`PlayerRole::Impl::stream_ordinal`), which numbers both its codec header item and its STREAM_START event:
+ 
+-1. On `stream/end` the protocol task signals the sync task `COMMAND_STREAM_END` with the ordinal of the latest stream it started (`signal_stream_end()`), then pushes STREAM_END as a `PLAYER_STREAM` event onto the inbox ring; on `stream/start` it appends the numbered codec header to the sync task's item list, then pushes the STREAM_START carrying the same ordinal.
++1. On `stream/end` the protocol task signals the sync task `COMMAND_STREAM_END` with the ordinal of the latest stream it started (`signal_stream_end()`), then pushes STREAM_END, with its `SendspinStreamEndReason`, as a `PLAYER_STREAM` event onto the inbox ring; on `stream/start` it appends the numbered codec header to the sync task's item list, then pushes the STREAM_START carrying the same ordinal.
+ 2. The sync task finishes the stream and returns to IDLE, clearing `TASK_RUNNING`. A codec header numbered no later than the ended ordinal is discarded when the sync task takes it, so a header whose end overtook it is never started; a later header it takes while the ended stream is still ACTIVE is kept for IDLE rather than decoded into that stream.
+ 3. The main loop moves the ring events into `awaiting_sync_idle_events`. It holds STREAM_END, and everything behind it, until `SyncTask::is_running()` reads false, then fires `on_stream_end()`. While it holds, the drain runs again only when the sync task writes `sync_idle_slot` on its way back to idle.
+ 4. The main loop fires `on_stream_start()` and acknowledges the event's ordinal (`signal_stream_start()`, which sets `COMMAND_START` as the wake).
+@@ -210,7 +210,7 @@ PLAYER_STREAM ring events → on_stream_ring_event() → awaiting_sync_idle_even
+          For each event in order:
+            ├─ STREAM_END:
+            │    Sync task still running → wait for next tick
+-           │    Sync task idle → fire on_stream_end() if a stream is open, continue
++           │    Sync task idle → fire on_stream_end(reason) if a stream is open, continue
+            │
+            └─ STREAM_START:
+                 Take stream_params_slot only if stamped with the START's generation
+@@ -268,7 +268,7 @@ When a connection leaves the admitted array, `detach_inbound()` runs first. It d
+ `cleanup_connection_state()` then tears down the roles no remaining admitted connection owns, on the protocol task. When that is every role it also resets the inbox ring and the group and time-sync slots, and drops the pending pairing notes other than the outcome of an attempt, or the dismissal of a prompt, whose start an earlier drain delivered, a completed pairing's start and success, and the output hold's notes. A drop queues its own notes ahead of the teardown. Each role's teardown is split in two halves, with a `TeardownTracker` (`src/teardown_tracker.h`) on each role recording which teardowns the main loop has caught up with:
+ 
+ - The protocol-task half, the role's `cleanup()`, bumps its `cleanup_generation`, resets its Inbox slots and signals its thread. Everything the role queues from then on, events and slot payloads alike, carries the new generation. A teardown runs on the protocol task between two handlers, or from `stop()` once that task is joined, so a role handler loads the generation once at entry, runs whole under it and does not check it: the stamp is for the main loop and the role threads, which take what the handler queued on either side of a later teardown.
+-- The main-loop half, the role's `complete_teardown()`, resets what only the main loop touches (the player's held stream events and playback high-performance hold, the controller, metadata and color state, artwork's held displays) and delivers the role's clear: the controller, metadata and color clear callbacks, artwork's `on_image_clear()` for every channel, the visualizer's STREAM_END, which it queues in `held_events` for the drain to fire once the drain thread has passed the teardown's boundary, and the player's STREAM_END, which it queues in `awaiting_sync_idle_events` for the drain to fire once the sync task reads idle. `catch_up_teardown()` runs it once per teardown generation: at the head of every drain, from the event drain before the main loop acts on an event stamped with a newer generation, and from each role drain but the visualizer's before it applies a slot payload. A role drain takes (metadata and color: peeks at) its slot first and only then catches up to the role's current generation, so a payload the next connection wrote right after the teardown is applied after the clear, never wiped by it, and a payload from the torn-down connection, stamped with the older generation, is dropped instead of applied after its clear. The controller's supported-commands mask carries the same stamp, so `send_command()` reads a torn-down connection's mask as empty, and the command it queues carries the stamp it passed under, so a teardown between the check and the protocol task's drain drops the command there.
++- The main-loop half, the role's `complete_teardown()`, resets what only the main loop touches (the player's held stream events and playback high-performance hold, the controller, metadata and color state, artwork's held displays) and delivers the role's clear: the controller, metadata and color clear callbacks, artwork's `on_image_clear()` for every channel, the visualizer's STREAM_END, which it queues in `held_events` for the drain to fire once the drain thread has passed the teardown's boundary, and the player's STREAM_END, which it queues in `awaiting_sync_idle_events`, in place of any end still held there, for the drain to fire once the sync task reads idle. It carries the reason `cleanup()` left in `teardown_reason`: a removed role, or a lost connection (`stop()` included). `catch_up_teardown()` runs it once per teardown generation: at the head of every drain, from the event drain before the main loop acts on an event stamped with a newer generation, and from each role drain but the visualizer's before it applies a slot payload. A role drain takes (metadata and color: peeks at) its slot first and only then catches up to the role's current generation, so a payload the next connection wrote right after the teardown is applied after the clear, never wiped by it, and a payload from the torn-down connection, stamped with the older generation, is dropped instead of applied after its clear. The controller's supported-commands mask carries the same stamp, so `send_command()` reads a torn-down connection's mask as empty, and the command it queues carries the stamp it passed under, so a teardown between the check and the protocol task's drain drops the command there.
+ 
+ The source's `cleanup()` closes the stream gate without a message and clears the authorization; it recalls nothing, since the source holds no inbound ring item. The player's, the visualizer's and the artwork role's `cleanup()` also return what the sync task, the visualizer drain thread or the artwork decode thread has not taken, right after the generation bump and on the thread that hands the items over (`InboundConsumer::recall()`), so every item recalled carries an older stamp; a consumer that takes such an item between the bump and the recall returns it, by its stamp, without acting on it. The visualizer's `cleanup()` also moves its boundary on (see [Visualizer Stream Events](#visualizer-stream-events)), so its drain thread returns a frame it holds. The artwork decode thread, woken by its `cleanup()`, also drops the images it assembles or parks once it sees the generation move on. A role removed by a `server/activate` takes the same path. In `stop()` the role threads are joined and their lists returned and unbound (`InboundConsumer::unbind()`) before the main loop runs the roles' `cleanup()`, whose recall then finds no ring bound.
+ 
+@@ -449,7 +449,7 @@ Every role this client drives has at most one owner among the admitted connectio
+ 
+ Because the activation is applied before the connection's next message is parsed, the role traffic a server sends right behind its `server/activate` finds the connection admitted and owning its roles. The first `client/state` opens the server's binary traffic for the roles, so it is never sent to a connection that is not admitted yet. It waits for the clock's first measurement, and step 8 of [the tick](#the-protocol-tasks-tick) sends it.
+ 
+-A later `server/activate` can remove roles. Each removed role runs the same `cleanup()` a lost connection runs, but the inbox ring is not reset, since the roles that stay active keep their queued events; the `cleanup_generation` stamp drops the removed role's stale ones instead. Nothing is restarted when an activation adds the role back: its role thread never stopped, so it returns through the `client/state` that activation publishes and, for a stream role, the next `stream/start`.
++A later `server/activate` can remove roles. Each removed role runs the same `cleanup()` a lost connection runs (the player's through `cleanup_removed_role()`, which gives its stream end another reason), but the inbox ring is not reset, since the roles that stay active keep their queued events; the `cleanup_generation` stamp drops the removed role's stale ones instead. Nothing is restarted when an activation adds the role back: its role thread never stopped, so it returns through the `client/state` that activation publishes and, for a stream role, the next `stream/start`.
+ 
+ ### Time Filter Slot
+ 
+diff --git a/include/sendspin/player_role.h b/include/sendspin/player_role.h
+index f3095f6f093661bf9e83df7dfc7f948256a4761a..fbf5fb5a854434aa838505bc1e809edc9bf310e4 100644
 --- a/include/sendspin/player_role.h
 +++ b/include/sendspin/player_role.h
-@@ -42,6 +42,25 @@
-     SET_OUTPUT_DELAY,  // Set the output delay
+@@ -81,6 +81,16 @@ struct ServerCommandMessage {
+     std::optional<ServerPlayerCommandObject> player;
  };
  
-+/// @brief Why a player stream ended, delivered to PlayerRoleListener::on_stream_end().
-+///
-+/// The three reasons are indistinguishable from the listener's public surface otherwise: the
-+/// public client API carries no active-role signal (client.h exposes no on_activate and no role
-+/// add/remove callback), and the natural-end and teardown producers enqueue the same event type.
-+/// A consumer that must finish the buffered tail on a natural end but fence and discard it on a
-+/// removal or a lost connection relies on this typed reason.
++/// @brief Why the stream on_stream_end() reports ended, which says what becomes of the audio the
++/// output still holds
 +enum class SendspinStreamEndReason : uint8_t {
-+    /// The server sent stream/end while the player role stays in the session's active roles: the
-+    /// buffered tail should be allowed to finish (drain / FINISH).
-+    NATURAL = 0,
-+    /// A server/activate took player@v1 out of active_roles: the stream must be fenced and the
-+    /// buffered audio discarded, not finished. The connection itself survives.
-+    ROLE_REMOVED = 1,
-+    /// The connection was lost (drop_connection()/cleanup_connection_state()) or the client was
-+    /// stopped: fence and discard.
-+    DISCONNECTED = 2,
++    NATURAL,       ///< The server ended it: the output may play out what it holds.
++    ROLE_REMOVED,  ///< A server/activate removed the player role or dropped 'playback': the output
++                   ///< discards what it holds.
++    DISCONNECTED,  ///< The connection was lost or closed, or the client stopped: the output
++                   ///< discards what it holds.
 +};
 +
- /// @brief Stream parameters sent by the server in stream/start messages
- struct ServerPlayerStreamObject {
-     std::optional<SendspinCodecFormat> codec{};
-@@ -94,12 +113,35 @@
-     /// @brief Called when a new audio stream starts
-     virtual void on_stream_start() {}
- 
--    /// @brief Called when the audio stream ends
-+    /// @brief Called when the audio stream ends, with the reason it ended
+ /// @brief Listener for player role events
+ ///
+ /// THREAD SAFETY: on_audio_output() fires on the sync task's background thread.
+@@ -107,7 +117,18 @@ public:
+     ///
+     /// Also fires when a server/activate takes the player role out of the session's active roles,
+     /// which stops the decode and discards the buffered audio rather than letting it finish, and
+-    /// when one drops the 'playback' activity while the stream runs.
++    /// when one drops the 'playback' activity while the stream runs. The default calls
++    /// on_stream_end(), for a listener that treats every end alike.
 +    ///
-+    /// The default forwards to the legacy reason-less on_stream_end() below, so an implementer
-+    /// that overrides only that form keeps receiving every stream end unchanged. New
-+    /// implementations should override this overload and branch on @p reason: finish the buffered
-+    /// tail only for NATURAL, and fence/discard for ROLE_REMOVED or DISCONNECTED.
-+    /// @param reason Why the stream ended (see SendspinStreamEndReason).
-+    virtual void on_stream_end(SendspinStreamEndReason reason) {
-+        (void)reason;
++    /// What the output still plays of the stream is not to be reported with notify_audio_played()
++    /// any more: the library would count it for the next stream and play all of that off its time.
++    /// @param reason Why it ended. An end a role removal or a disconnect overtakes before it is
++    ///        reported carries the later reason.
++    virtual void on_stream_end(SendspinStreamEndReason /*reason*/) {
 +        this->on_stream_end();
 +    }
 +
-+    /// @brief Called when the audio stream ends (legacy, reason-less form)
-     ///
--    /// Also fires when a server/activate takes the player role out of the session's active roles,
--    /// which stops the decode and discards the buffered audio rather than letting it finish.
-+    /// Kept for source compatibility: the reason-carrying overload above calls this by default.
-+    /// Prefer overriding on_stream_end(SendspinStreamEndReason) so a removal or a disconnect is
-+    /// not silently treated as a natural end.
++    /// @brief Called when the audio stream ends, whatever the reason
      virtual void on_stream_end() {}
  
-+    /// @brief Called when the server seeks within the active stream (server stream/clear)
-+    ///
-+    /// stream/clear is not a stream lifecycle event: the stream stays open, no stream/start
-+    /// follows, and the role's internal ring buffer is flushed while decoding resumes for the same
-+    /// stream. It fires on the main loop, in arrival order relative to on_stream_start() and
-+    /// on_stream_end(). The SDK flushes only its own encoded ring; a consumer that has already
-+    /// accepted (written and had acknowledged) audio into a downstream sink must discard its
-+    /// not-yet-played accepted bytes here, or pre-seek audio replays after the seek.
-+    virtual void on_stream_clear() {}
-+
      /// @brief Called when the volume is changed by the server
-     virtual void on_volume_changed(uint8_t /*volume*/) {}
- 
-diff -ruN a/src/client.cpp b/src/client.cpp
+diff --git a/src/client.cpp b/src/client.cpp
+index c1ae8eb82525bf67767e3c19495068018c3d0020..54e46ce5d775009d6e1b642dbaed5649083eb65d 100644
 --- a/src/client.cpp
 +++ b/src/client.cpp
-@@ -1077,7 +1077,7 @@
+@@ -1901,7 +1901,11 @@ void SendspinClient::apply_role_removals(SendspinConnection* conn, uint16_t remo
+         // For artwork, roles/artwork/v1.md "Server -> Client: Artwork (Binary)" clears the current
+         // image and discards the pending one for the whole role, which cleanup() carries out per
+         // channel.
+-        impl.cleanup();
++        if constexpr (requires { impl.cleanup_removed_role(); }) {
++            impl.cleanup_removed_role();
++        } else {
++            impl.cleanup();
++        }
+     });
+ }
  
+@@ -1913,7 +1917,7 @@ void SendspinClient::end_playback_streams([[maybe_unused]] SendspinConnection* c
  #ifdef SENDSPIN_ENABLE_PLAYER
-     if (this->player_) {
--        this->player_->impl_->cleanup();
-+        this->player_->impl_->cleanup(SendspinStreamEndReason::DISCONNECTED);
+     // A STREAM_END behind the stream's own fires nothing (PlayerRole::Impl::drain_events())
+     if (this->player_ && manager.owns_role(conn, SendspinRole::PLAYER)) {
+-        this->player_->impl_->handle_stream_end();
++        this->player_->impl_->handle_stream_end(SendspinStreamEndReason::ROLE_REMOVED);
      }
  #endif
- #ifdef SENDSPIN_ENABLE_CONTROLLER
-@@ -2043,7 +2043,7 @@
-     // publishes, and a stream role re-arms on the next stream/start.
- #ifdef SENDSPIN_ENABLE_PLAYER
-     if (this->player_ && role_removed(roles_before, roles_after, SendspinRole::PLAYER)) {
--        this->player_->impl_->cleanup();
-+        this->player_->impl_->cleanup(SendspinStreamEndReason::ROLE_REMOVED);
-     }
- #endif
- #ifdef SENDSPIN_ENABLE_CONTROLLER
-diff -ruN a/src/player_role.cpp b/src/player_role.cpp
+ #ifdef SENDSPIN_ENABLE_VISUALIZER
+diff --git a/src/inbox.h b/src/inbox.h
+index b736add267a112f5b0240513b41042228de8ba74..e03e63aca0cca187b1277c161edd71922a74d005 100644
+--- a/src/inbox.h
++++ b/src/inbox.h
+@@ -77,10 +77,11 @@ enum class InboxEventType : uint8_t {
+ struct InboxEvent {
+     InboxEventType type{};
+     uint8_t code{0};  // Role-local enum value; 0 when unused
+-    /// Producer-defined sequence number, 0 when unused: the stream ordinal of a player
+-    /// STREAM_START, which the drain hands back to the sync task as its start acknowledgement, or
+-    /// a visualizer stream event's lifecycle ordinal, which the drain hands back to the drain
+-    /// thread likewise.
++    /// Producer-defined number, 0 when unused: the SendspinStreamEndReason of a player STREAM_END,
++    /// which the drain passes to on_stream_end(), or a sequence number: the stream ordinal of a
++    /// player STREAM_START, which the drain hands back to the sync task as its start
++    /// acknowledgement, or a visualizer stream event's lifecycle ordinal, which the drain hands
++    /// back to the drain thread likewise.
+     uint16_t serial{0};
+     /// Teardown generation of the producing role at push time, 0 for events that have none; the
+     /// consumer drops a mismatch so an event queued before a teardown cannot act after it (see
+diff --git a/src/player_role.cpp b/src/player_role.cpp
+index f079f0d6c5a8d7fbb0195ec97458813a26540499..29baa2be900665e2c07caaae64b7182643e6e135 100644
 --- a/src/player_role.cpp
 +++ b/src/player_role.cpp
-@@ -403,8 +403,11 @@
-     }
+@@ -507,7 +507,8 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
  
      if (!header_sent) {
-+        // A start that could not open a stream is not a natural end of one; it carries the
-+        // natural code so any consumer that nevertheless observes it (the stream_active gate in
-+        // drain_events() normally suppresses it) treats it as "no tail to finish".
-         this->sync_task->signal_stream_end();
--        this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation);
-+        this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END_NATURAL, generation);
+         this->sync_task->signal_stream_end(this->stream_ordinal);
+-        this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation, 0);
++        this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation,
++                                   static_cast<uint16_t>(SendspinStreamEndReason::NATURAL));
          return;
      }
- 
-@@ -431,8 +434,10 @@
+     this->stream_ordinal = ordinal;
+@@ -521,13 +522,14 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
+     this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_START, generation, ordinal);
  }
  
- void PlayerRole::Impl::handle_stream_end(uint32_t generation) const {
-+    // The server ended the stream while the player role stays active: the consumer is told
-+    // NATURAL so it can let the buffered tail finish.
-     this->sync_task->signal_stream_end();
--    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation);
-+    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END_NATURAL, generation);
+-void PlayerRole::Impl::handle_stream_end() const {
++void PlayerRole::Impl::handle_stream_end(SendspinStreamEndReason reason) const {
+     const uint32_t generation = this->cleanup_generation.load(std::memory_order_acquire);
+     this->sync_task->signal_stream_end(this->stream_ordinal);
+     // The sync task discards the ended stream's audio when it reaches it; its charge goes now,
+     // since the next stream may refill the whole buffer first (see handle_stream_clear()).
+     this->sync_task->inbound().release_charges();
+-    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation, 0);
++    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation,
++                               static_cast<uint16_t>(reason));
  }
  
- void PlayerRole::Impl::handle_stream_clear(uint32_t generation) const {
-@@ -453,6 +458,11 @@
-         // may be discarded along with the old.
-         SS_LOGW(TAG, "Failed to enqueue stream/clear marker; seek boundary may be imprecise");
-     }
-+    // Notify the consumer so it can discard audio it already accepted into its own sink: the
-+    // marker above bounds the *SDK's* ring, not a consumer buffer that already holds
-+    // acknowledged pre-seek frames. Queued through the inbox (not fired here) like every other
-+    // stream event, so the callback runs on the main loop in arrival order.
-+    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_CLEAR, generation);
- }
- 
- void PlayerRole::Impl::handle_server_command(const ServerCommandMessage& cmd,
-@@ -534,7 +544,7 @@
-     }
- 
-     // --- Process awaiting sync idle events ---
--    // Stream lifecycle arrivals (STREAM_START/STREAM_END) are appended directly to
-+    // Stream lifecycle arrivals (STREAM_START / STREAM_END_* / STREAM_CLEAR) are appended directly to
-     // awaiting_sync_idle_events by on_stream_ring_event(), called from the ring drain in
-     // SendspinClient::loop() before role drain_events() runs each tick, so every event pushed
-     // this tick is already in the vector below in FIFO arrival order.
-@@ -550,18 +560,22 @@
-         // NOLINTNEXTLINE(modernize-loop-convert): body mutates the vector, see above
-         for (size_t idx = 0; idx < this->awaiting_sync_idle_events.size(); ++idx) {
-             const PlayerStreamCallbackType event = this->awaiting_sync_idle_events[idx];
--            if (event == PlayerStreamCallbackType::STREAM_END && !sync_idle) {
-+            const std::optional<SendspinStreamEndReason> end_reason = stream_end_reason_of(event);
-+            if (end_reason.has_value() && !sync_idle) {
-                 break;  // Wait for sync task to go idle before firing this and anything after it
-             }
- 
-             switch (event) {
--                case PlayerStreamCallbackType::STREAM_END:
-+                case PlayerStreamCallbackType::STREAM_END_NATURAL:
-+                case PlayerStreamCallbackType::STREAM_END_ROLE_REMOVED:
-+                case PlayerStreamCallbackType::STREAM_END_DISCONNECTED: {
-                     // Only fire the callback when a stream is actually open: cleanup() enqueues
--                    // an unconditional STREAM_END (and a failed stream start enqueues one with no
-+                    // an unconditional end event (and a failed stream start enqueues one with no
-                     // preceding START), so gating here keeps on_stream_end() paired 1:1 with
--                    // on_stream_start()
-+                    // on_stream_start(). The typed reason tells the consumer whether to finish
-+                    // the buffered tail (NATURAL) or fence and discard it (removal/disconnect).
-                     if (this->listener && this->stream_active) {
--                        this->listener->on_stream_end();
-+                        this->listener->on_stream_end(end_reason.value());
+ void PlayerRole::Impl::handle_stream_clear() {
+@@ -678,7 +680,8 @@ void PlayerRole::Impl::drain_events() {
+                     if (this->stream_active) {
+                         this->stream_active = false;
+                         if (this->listener) {
+-                            this->listener->on_stream_end();
++                            this->listener->on_stream_end(
++                                static_cast<SendspinStreamEndReason>(event.serial));
+                         }
                      }
-                     this->stream_active = false;
                      if (this->high_performance_requested_for_playback) {
-@@ -569,6 +583,16 @@
-                         this->high_performance_requested_for_playback = false;
-                     }
-                     break;
-+                }
-+                case PlayerStreamCallbackType::STREAM_CLEAR:
-+                    // A seek is not a stream lifecycle event: it neither opens nor closes the
-+                    // stream, so it is delivered regardless of stream_active, leaves the
-+                    // start/end pairing and the high-performance hold untouched, and keeps its
-+                    // arrival position (a clear queued before a pending end is seen first).
-+                    if (this->listener) {
-+                        this->listener->on_stream_clear();
-+                    }
-+                    break;
-                 case PlayerStreamCallbackType::STREAM_START: {
-                     // Request high-performance networking for playback (deferred from the
-                     // network thread's handle_stream_start so the listener callback and the
-@@ -629,7 +653,7 @@
+@@ -731,9 +734,11 @@ void PlayerRole::Impl::drain_events() {
      }
  }
  
 -void PlayerRole::Impl::cleanup() {
 +void PlayerRole::Impl::cleanup(SendspinStreamEndReason reason) {
-     // Flag the teardown before anything else: it tells a drain_events() frame that may be on the
-     // call stack right now (a listener callback re-entering teardown) that the stream is gone,
-     // and it stamps every event queued from here on, so the STREAM_END below is delivered while
-@@ -650,9 +674,9 @@
-     this->event_state->stream_params_slot.reset();
-     this->event_state->command_slot.reset();
+     // Flag the teardown before anything else: it stamps every event queued from here on, so a
+-    // START this teardown just invalidated is discarded (see cleanup_generation).
++    // START this teardown just invalidated is discarded (see cleanup_generation). The generation
++    // publishes the reason to the main loop's complete_teardown().
++    this->teardown_reason.store(reason, std::memory_order_relaxed);
+     this->cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
  
--    // Enqueue a clean STREAM_END - drain_events() will fire the callback (enqueue_stream_event()
--    // logs if the ring is too full to take it)
--    this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_END, generation);
-+    // Enqueue a clean STREAM_END carrying `reason` - drain_events() will fire the callback
-+    // (enqueue_stream_event() logs if the ring is too full to take it)
-+    this->enqueue_stream_event(stream_end_code_of(reason), generation);
- 
-     // Clear awaiting events too (main-thread only, no mutex needed)
+     // Return the items the sync task has not taken; one it takes before this carries the earlier
+@@ -759,8 +764,10 @@ void PlayerRole::Impl::complete_teardown() {
+     // listener. The drain fires it once the sync task, which cleanup() told to end the stream,
+     // reads idle, and only when a stream is open (see the STREAM_END gate in drain_events()).
      this->awaiting_sync_idle_events.clear();
-@@ -682,13 +706,12 @@
- void PlayerRole::Impl::enqueue_stream_event(PlayerStreamCallbackType event,
-                                             uint32_t generation) const {
-     // A dropped STREAM_START would leave the sync task waiting for its start signal forever;
--    // a dropped STREAM_END would leave the consumer believing the stream is still active. Both
-+    // a dropped STREAM_END_* would leave the consumer believing the stream is still active. Both
-     // wedge the stream, so log the drop at ERROR (the helper defaults to WARN, which suits the
-     // idempotent CLEARED events but understates a wedged player stream).
--    push_event_or_log(
--        this->inbox, InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(event), TAG,
--        event == PlayerStreamCallbackType::STREAM_START ? "STREAM_START" : "STREAM_END", generation,
--        /*error_level=*/true);
-+    push_event_or_log(this->inbox, InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(event), TAG,
-+                      stream_event_name(event), generation,
-+                      /*error_level=*/true);
+-    this->awaiting_sync_idle_events.push_back(InboxEvent{
+-        InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(PlayerStreamCallbackType::STREAM_END)});
++    InboxEvent end{InboxEventType::PLAYER_STREAM,
++                   static_cast<uint8_t>(PlayerStreamCallbackType::STREAM_END)};
++    end.serial = static_cast<uint16_t>(this->teardown_reason.load(std::memory_order_relaxed));
++    this->awaiting_sync_idle_events.push_back(end);
+     this->awaiting_sync_idle = false;
+     if (this->high_performance_requested_for_playback) {
+         this->client->release_high_performance();
+@@ -773,11 +780,11 @@ void PlayerRole::Impl::complete_teardown() {
+ // ============================================================================
+ 
+ void PlayerRole::Impl::enqueue_stream_event(PlayerStreamCallbackType event, uint32_t generation,
+-                                            uint16_t ordinal) const {
++                                            uint16_t serial) const {
+     push_event_or_log(
+         this->inbox, InboxEventType::PLAYER_STREAM, static_cast<uint8_t>(event), TAG,
+         event == PlayerStreamCallbackType::STREAM_START ? "STREAM_START" : "STREAM_END", generation,
+-        ordinal);
++        serial);
  }
  
  void PlayerRole::Impl::load_output_delay() {
-diff -ruN a/src/player_role_impl.h b/src/player_role_impl.h
+diff --git a/src/player_role_impl.h b/src/player_role_impl.h
+index 06c4f7292da16f3759052278ff9337e654f46dcf..13f9dc33a7fdba6b8dc946bfa226ad76ec82daf6 100644
 --- a/src/player_role_impl.h
 +++ b/src/player_role_impl.h
-@@ -35,11 +35,65 @@
- struct ClientStateMessage;
- 
- /// @brief Deferred stream lifecycle callback types queued from the network thread
-+///
-+/// The value rides InboxEvent::code (uint8_t) into the shared ring; the client's PLAYER_STREAM
-+/// dispatch casts it back and hands it to on_stream_ring_event(). The STREAM_END_* variants carry
-+/// the SendspinStreamEndReason that drain_events() delivers to on_stream_end(reason), and
-+/// STREAM_CLEAR marks a seek (server stream/clear) that drain_events() delivers to
-+/// on_stream_clear(). STREAM_START keeps the value 0 it has always had, so the ring's
-+/// "code == 0 when unused" contract is unchanged.
+@@ -40,7 +40,7 @@ struct PlayerStreamPayload;
+ /// @brief Deferred stream lifecycle callback types queued from the protocol task
  enum class PlayerStreamCallbackType : uint8_t {
--    STREAM_START,  // New stream is starting
+     STREAM_START,  // New stream is starting
 -    STREAM_END,    // Stream ended normally
-+    STREAM_START = 0,             // New stream is starting
-+    STREAM_END_NATURAL = 1,       // Stream ended normally; the role stays active
-+    STREAM_END_ROLE_REMOVED = 2,  // server/activate removed the player role
-+    STREAM_END_DISCONNECTED = 3,  // connection lost / client stopped
-+    STREAM_CLEAR = 4,             // server stream/clear (seek) within the active stream
++    STREAM_END,    // Stream ended (SendspinStreamEndReason)
  };
  
-+/// @brief Maps a stream-end event to the public reason it carries, or nullopt for a non-end event.
-+inline std::optional<SendspinStreamEndReason> stream_end_reason_of(PlayerStreamCallbackType event) {
-+    switch (event) {
-+        case PlayerStreamCallbackType::STREAM_END_NATURAL:
-+            return SendspinStreamEndReason::NATURAL;
-+        case PlayerStreamCallbackType::STREAM_END_ROLE_REMOVED:
-+            return SendspinStreamEndReason::ROLE_REMOVED;
-+        case PlayerStreamCallbackType::STREAM_END_DISCONNECTED:
-+            return SendspinStreamEndReason::DISCONNECTED;
-+        default:
-+            return std::nullopt;
-+    }
-+}
-+
-+/// @brief Maps a public stream-end reason to the ring event code that carries it.
-+inline PlayerStreamCallbackType stream_end_code_of(SendspinStreamEndReason reason) {
-+    switch (reason) {
-+        case SendspinStreamEndReason::ROLE_REMOVED:
-+            return PlayerStreamCallbackType::STREAM_END_ROLE_REMOVED;
-+        case SendspinStreamEndReason::DISCONNECTED:
-+            return PlayerStreamCallbackType::STREAM_END_DISCONNECTED;
-+        case SendspinStreamEndReason::NATURAL:
-+        default:
-+            return PlayerStreamCallbackType::STREAM_END_NATURAL;
-+    }
-+}
-+
-+/// @brief Human-readable name of a player stream event for the drop log.
-+inline const char* stream_event_name(PlayerStreamCallbackType event) {
-+    switch (event) {
-+        case PlayerStreamCallbackType::STREAM_START:
-+            return "STREAM_START";
-+        case PlayerStreamCallbackType::STREAM_END_NATURAL:
-+            return "STREAM_END_NATURAL";
-+        case PlayerStreamCallbackType::STREAM_END_ROLE_REMOVED:
-+            return "STREAM_END_ROLE_REMOVED";
-+        case PlayerStreamCallbackType::STREAM_END_DISCONNECTED:
-+            return "STREAM_END_DISCONNECTED";
-+        case PlayerStreamCallbackType::STREAM_CLEAR:
-+            return "STREAM_CLEAR";
-+    }
-+    return "PLAYER_STREAM_EVENT";
-+}
-+
  /// @brief One binary audio chunk, split into the parts roles/player/v1.md "Audio Chunks
- /// (Binary)" defines after the message type byte.
- struct AudioChunk {
-@@ -117,14 +171,16 @@
-         return generation == this->cleanup_generation.load(std::memory_order_acquire);
-     }
- 
--    /// @brief Stops the role and discards its state. Main loop only.
-+    /// @brief Stops the role and discards its state, reporting why. Main loop only.
-     ///
-     /// Shared by the two paths that take the role out of service: a connection being torn down
--    /// (SendspinClient::cleanup_connection_state()) and a server/activate that removes the role
--    /// from active_roles (SendspinClient::apply_role_removals()). Listener callbacks are queued on
--    /// the inbox rather than fired here, because both callers run under the connection manager's
--    /// conn_ptr_mutex_.
+@@ -114,14 +114,17 @@ struct PlayerRole::Impl : RoleTeardown {
+     /// (Binary)" and the caller must close the connection; true when handed over or discarded.
+     bool handle_binary(InboundMessage& message, bool takes_audio);
+     void handle_stream_start(const PlayerStreamPayload& player);
+-    void handle_stream_end() const;
++    /// @param reason What on_stream_end() reports: NATURAL for the server's stream/end,
++    /// ROLE_REMOVED for an activation that drops 'playback'.
++    void handle_stream_end(SendspinStreamEndReason reason = SendspinStreamEndReason::NATURAL) const;
+     void handle_stream_clear();
+     /// @brief A stream/clear with from_timestamp: discards the audio at or after `from_us` and
+     /// keeps the earlier audio playing.
+     void handle_stream_clear_from(int64_t from_us) const;
+     void handle_server_command(const ServerCommandMessage& cmd) const;
+     /// @brief Holds a PLAYER_STREAM event (code: PlayerStreamCallbackType; serial: a STREAM_START's
+-    /// stream ordinal) in awaiting_sync_idle_events. Main loop.
++    /// stream ordinal, a STREAM_END's SendspinStreamEndReason) in awaiting_sync_idle_events. Main
++    /// loop.
+     void on_stream_ring_event(const InboxEvent& event);
+     /// @brief Tells the main loop the sync task returned to idle from a stream (sync_idle_slot).
+     /// Sync task.
+@@ -148,7 +151,13 @@ struct PlayerRole::Impl : RoleTeardown {
+     /// (SendspinClient::cleanup_connection_state()) and a server/activate that removes the role
+     /// from active_roles (SendspinClient::apply_role_removals()). The main loop catches up on it
+     /// (catch_up_teardown()) with complete_teardown().
 -    void cleanup();
-+    /// (SendspinClient::cleanup_connection_state(), reason DISCONNECTED) and a server/activate that
-+    /// removes the role from active_roles (SendspinClient::apply_role_removals(), reason
-+    /// ROLE_REMOVED). The reason is carried on the queued STREAM_END event and delivered to
-+    /// on_stream_end(reason). Listener callbacks are queued on the inbox rather than fired here,
-+    /// because both callers run under the connection manager's conn_ptr_mutex_.
-+    /// @param reason Why the role is being taken out of service.
-+    void cleanup(SendspinStreamEndReason reason);
-     /// @brief Joins the sync task thread and discards its buffered audio; no-op if not started.
-     void stop() const;
++    /// @param reason What the STREAM_END the teardown owes the listener reports.
++    void cleanup(SendspinStreamEndReason reason = SendspinStreamEndReason::DISCONNECTED);
++
++    /// @brief cleanup() for a server/activate that removed the role while its connection stays up.
++    void cleanup_removed_role() {
++        this->cleanup(SendspinStreamEndReason::ROLE_REMOVED);
++    }
  
-diff -ruN a/tests/lifecycle_test_fixtures.h b/tests/lifecycle_test_fixtures.h
+     /// @brief The main-loop teardown half: replaces the stream events the teardown overtook with
+     /// the STREAM_END it owes the listener (fired once the sync task reads idle) and releases the
+@@ -172,9 +181,10 @@ struct PlayerRole::Impl : RoleTeardown {
+     // ========================================
+ 
+     /// Queues a stream lifecycle event stamped with `generation`, which the drain compares
+-    /// against the live counter before dispatching it, and carrying a STREAM_START's `ordinal`.
++    /// against the live counter before dispatching it, and carrying `serial`: a STREAM_START's
++    /// ordinal, or a STREAM_END's SendspinStreamEndReason.
+     void enqueue_stream_event(PlayerStreamCallbackType event, uint32_t generation,
+-                              uint16_t ordinal) const;
++                              uint16_t serial) const;
+     void load_output_delay();
+     void persist_output_delay() const;
+     uint16_t get_effective_output_delay_ms() const;
+@@ -225,6 +235,9 @@ struct PlayerRole::Impl : RoleTeardown {
+     /// Written by set_output_delay_adjustable() on the consumer's thread; read on the main loop
+     /// and the sync task.
+     std::atomic<bool> output_delay_adjustable{false};
++    /// The reason of the latest teardown. Written by cleanup() before it moves cleanup_generation
++    /// on, so the main loop that reads the generation reads its reason, or a later teardown's.
++    std::atomic<SendspinStreamEndReason> teardown_reason{SendspinStreamEndReason::DISCONNECTED};
+     uint8_t volume{0};
+     bool volume_adjustable{true};
+ };
+diff --git a/tests/lifecycle_test_fixtures.h b/tests/lifecycle_test_fixtures.h
+index cfb736423895761a4e279e13b7eb6bd5178e7beb..2b9df0729d9c487880d7a3de49adc72afd95250c 100644
 --- a/tests/lifecycle_test_fixtures.h
 +++ b/tests/lifecycle_test_fixtures.h
-@@ -1146,13 +1146,16 @@
+@@ -1290,11 +1290,13 @@ public:
      void on_stream_start() override {
          ++this->stream_starts;
      }
 -    void on_stream_end() override {
 +    void on_stream_end(SendspinStreamEndReason reason) override {
          ++this->stream_ends;
-+        this->last_stream_end_reason = reason;
++        this->last_end_reason = reason;
      }
  
      std::atomic<size_t> audio_writes{0};
++    std::optional<SendspinStreamEndReason> last_end_reason;
      int stream_starts{0};
      int stream_ends{0};
-+    /// Why the most recent end fired; main-loop thread only, like the counters above.
-+    SendspinStreamEndReason last_stream_end_reason{SendspinStreamEndReason::NATURAL};
  };
+diff --git a/tests/test_client_lifecycle.cpp b/tests/test_client_lifecycle.cpp
+index f36805810e9f420a8e7040414dae97b9293720d3..d578681cd751297e5f557892264404d205008099 100644
+--- a/tests/test_client_lifecycle.cpp
++++ b/tests/test_client_lifecycle.cpp
+@@ -442,6 +442,7 @@ TEST(ClientLifecycle, StopEndsTheStreamAndRestartPlaysAgain) {
  
- /// Records what each metadata update carried, and counts the clears behind a teardown.
-diff -ruN a/tests/test_player_role.cpp b/tests/test_player_role.cpp
+         // The clear callback was delivered inside stop(), not left for a loop() tick.
+         EXPECT_EQ(listener.stream_ends, cycle + 1);
++        EXPECT_EQ(listener.last_end_reason, SendspinStreamEndReason::DISCONNECTED);
+         EXPECT_EQ(listener.stream_starts, cycle + 1);
+         wait_until([&] { return server->closed(); });
+         EXPECT_EQ(server->goodbye_reason().value_or(""), "shutdown");
+diff --git a/tests/test_player_role.cpp b/tests/test_player_role.cpp
+index 4d5dff56802ff5291a36c9f6204e197b9ab90bbe..690070f3363fd7d6bdcf8028abeeb3189275a6e1 100644
 --- a/tests/test_player_role.cpp
 +++ b/tests/test_player_role.cpp
-@@ -337,10 +337,12 @@
-         if (events[i].type != InboxEventType::PLAYER_STREAM) {
-             continue;
-         }
--        if (static_cast<PlayerStreamCallbackType>(events[i].code) ==
--            PlayerStreamCallbackType::STREAM_START) {
-+        const PlayerStreamCallbackType event =
-+            static_cast<PlayerStreamCallbackType>(events[i].code);
-+        if (event == PlayerStreamCallbackType::STREAM_START) {
-             ++counts.starts;
--        } else {
-+        } else if (stream_end_reason_of(event).has_value()) {
-+            // STREAM_CLEAR is a seek marker, not a stream end; only the STREAM_END_* codes count.
-             ++counts.ends;
-         }
-     }
-@@ -412,7 +414,7 @@
-         auto impl = make_impl();
-         const uint32_t captured = live_generation(*impl);
+@@ -22,8 +22,11 @@
+ /// never start the client, so they publish and adopt each client/state snapshot and dispatch the
+ /// message themselves, reaching SendspinClient's protocol_task_, build_client_state(),
+ /// adopt_client_state(), connection_manager_ (its install_admitted()) and
+-/// process_binary_message(). The fade tests call SyncTask's adjust_length() on a SyncContext of
+-/// their own, as only a chosen correction of known audio pins its output.
++/// process_binary_message(). The stream end test reaches the calls a stream ends through the same
++/// way: process_json_message(), apply_role_removals(), end_playback_streams(),
++/// cleanup_connection_state() and the main loop's drain_inbox(). The fade tests call SyncTask's
++/// adjust_length() on a SyncContext of their own, as only a chosen correction of known audio pins
++/// its output.
  
--        impl->cleanup();
-+        impl->cleanup(SendspinStreamEndReason::DISCONNECTED);
-         ASSERT_EQ(drain_stream_events(*impl).ends, 1) << "cleanup() queued no STREAM_END";
-         ASSERT_TRUE(impl->sync_task->encoded_ring_buffer_->is_empty());
- 
-@@ -605,3 +607,171 @@
-         EXPECT_EQ(fixture.player->get_output_delay_ms(), row.expected_delay_ms);
+ #include "audio_utils.h"
+ #include "connection.h"
+@@ -927,6 +930,130 @@ TEST(PlayerInboundHandOff, ATeardownRecallsTheItemsTheSyncTaskHasNotTaken) {
      }
  }
-+
-+
-+// ============================================================================
-+// Stream-end reason + seek-clear notification
-+// ============================================================================
-+//
-+// The three reasons were previously indistinguishable at the public boundary: natural end, role
-+// removal and connection shutdown all delivered the same reason-less on_stream_end(). These
-+// tests pin the typed contract and the seek/clear notification, and prove the legacy reason-less
-+// override still fires (source compatibility). They drain the role's ring through the same
-+// generation gate SendspinClient::loop() applies to a PLAYER_STREAM event before calling
-+// on_stream_ring_event(), then run the tick's drain_events(), so the ordering/fencing they assert
-+// is the ordering/fencing a real client produces.
-+
+ 
 +namespace {
 +
-+// A listener that records callback order and the stream-end reason of every end.
-+class ReasonRecordingListener : public PlayerRoleListener {
++/// Records the reason of each reported stream end.
++class StreamEndReasons : public PlayerRoleListener {
 +public:
-+    size_t on_audio_write(uint8_t*, size_t length, uint32_t) override { return length; }
-+    void on_stream_start() override { this->events.emplace_back("start"); }
-+    void on_stream_end(SendspinStreamEndReason reason) override {
-+        this->events.emplace_back("end");
-+        this->end_reasons.push_back(reason);
++    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
++                           uint32_t /*timeout_ms*/) override {
++        return pcm.size();
 +    }
-+    void on_stream_clear() override { this->events.emplace_back("clear"); }
++    void on_stream_end(SendspinStreamEndReason reason) override {
++        this->reasons.push_back(reason);
++    }
 +
-+    std::vector<std::string> events;
-+    std::vector<SendspinStreamEndReason> end_reasons;
++    std::vector<SendspinStreamEndReason> reasons;
 +};
 +
-+// A listener that overrides ONLY the legacy reason-less form: the new reason overload must still
-+// reach it unchanged (source compatibility for existing implementers).
-+class LegacyNoArgListener : public PlayerRoleListener {
++/// Overrides only the end callback without a reason, as a listener that treats every end alike.
++class StreamEndCount : public PlayerRoleListener {
 +public:
-+    size_t on_audio_write(uint8_t*, size_t length, uint32_t) override { return length; }
-+    void on_stream_end() override { ++this->ends; }
++    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
++                           uint32_t /*timeout_ms*/) override {
++        return pcm.size();
++    }
++    void on_stream_end() override {
++        ++this->ends;
++    }
++
 +    int ends{0};
 +};
 +
-+// Drains the role's own ring exactly as SendspinClient::loop() dispatches a PLAYER_STREAM batch:
-+// each event is admitted only if its epoch still matches the role's teardown generation, then
-+// handed to on_stream_ring_event(); the tick's drain_events() runs once afterwards.
-+void pump_role_tick(PlayerRole::Impl& impl) {
-+    InboxEvent events[Inbox::EVENT_CAPACITY];
-+    const size_t n = impl.inbox->take_events(events, Inbox::EVENT_CAPACITY);
-+    for (size_t i = 0; i < n; ++i) {
-+        if (events[i].type != InboxEventType::PLAYER_STREAM) {
-+            continue;
-+        }
-+        if (event_is_current(events[i].epoch,
-+                             impl.cleanup_generation.load(std::memory_order_acquire),
-+                             "test", "a player stream event")) {
-+            impl.on_stream_ring_event(static_cast<PlayerStreamCallbackType>(events[i].code));
-+        }
-+    }
-+    impl.drain_events();
-+}
-+
-+// Starts a stream and drains the start tick, so the role is an active stream before the case runs.
-+void start_active_stream(PlayerRole::Impl& impl, uint32_t generation) {
-+    impl.handle_stream_start(pcm_stream_params(), generation);
-+    pump_role_tick(impl);
-+}
-+
 +}  // namespace
 +
-+TEST(PlayerStreamEndReason, NaturalEndIsReportedAsNatural) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->handle_stream_end(gen);
-+    pump_role_tick(*impl);
++// on_stream_end() says why the stream ended, since the output plays out what it holds after a
++// stream/end but discards it once the role, 'playback' or the connection is gone (messaging.md
++// "server/activate", "When applying a server/activate, the client MUST"). An end reported once
++// reports the last reason a teardown gave it, and an end the server's own stream/end came first
++// for stays natural when only 'playback' is dropped behind it: a server ends the stream before it
++// drops the activity, and that audio still plays out. Each row runs the events of one tick on the
++// test thread, through the client calls the protocol task makes, then the main loop's
++// drain_inbox(); the sync task has no thread, so no end waits for it.
++TEST(PlayerStreamEnd, StreamEndCarriesItsReason) {
++    using Reason = SendspinStreamEndReason;
++    enum class Event : uint8_t { STREAM_END, REFUSED_START, REMOVED, PLAYBACK_DROPPED, CONNECTION_LOST };
++    struct Row {
++        const char* name;
++        bool started;
++        std::vector<Event> events;
++        std::vector<Reason> reasons;
++    };
++    const Row rows[] = {
++        {"Control: nothing ends the stream", true, {}, {}},
++        {"stream/end", true, {Event::STREAM_END}, {Reason::NATURAL}},
++        {"a stream/start the player refuses", true, {Event::REFUSED_START}, {Reason::NATURAL}},
++        {"the role is removed", true, {Event::REMOVED}, {Reason::ROLE_REMOVED}},
++        {"'playback' is dropped", true, {Event::PLAYBACK_DROPPED}, {Reason::ROLE_REMOVED}},
++        {"the connection is lost", true, {Event::CONNECTION_LOST}, {Reason::DISCONNECTED}},
++        {"stream/end, then the role is removed", true, {Event::STREAM_END, Event::REMOVED},
++         {Reason::ROLE_REMOVED}},
++        {"stream/end, then 'playback' is dropped", true,
++         {Event::STREAM_END, Event::PLAYBACK_DROPPED}, {Reason::NATURAL}},
++        {"the role is removed, then the connection is lost", true,
++         {Event::REMOVED, Event::CONNECTION_LOST}, {Reason::DISCONNECTED}},
++        {"the role is removed without a stream", false, {Event::REMOVED}, {}},
++    };
++    for (const Row& row : rows) {
++        SCOPED_TRACE(row.name);
++        InboundRing ring;  // outlives the client, whose sync task holds a pointer to it
++        create_test_ring(ring);
++        for (const bool with_reason : {true, false}) {
++            SCOPED_TRACE(with_reason ? "listener takes the reason" : "listener ignores the reason");
++            StreamEndReasons reasons;
++            StreamEndCount count;
++            SendspinClient client(make_client_config("stream-end-reason"));
++            PlayerRoleConfig config = make_player_config();
++            config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
++            PlayerRole& player = client.add_player(std::move(config));
++            player.set_listener(with_reason ? static_cast<PlayerRoleListener*>(&reasons) : &count);
++            PlayerRole::Impl& impl = *player.impl_;
++            bind_items(impl, ring);
++            auto conn = std::make_shared<AdmittedTestConnection>();
++            conn->apply_server_activate(ActivitySet{SendspinActivity::PLAYBACK},
++                                        ActiveRoles{"player@v1"}, std::nullopt, std::nullopt);
++            client.connection_manager_->install_admitted(conn, role_mask_bit(SendspinRole::PLAYER));
++            if (row.started) {
++                impl.handle_stream_start({pcm_stream_params()});
++                client.drain_inbox();
++                ASSERT_TRUE(player.stream_info().has_value());
++            }
 +
-+    ASSERT_EQ(listener.end_reasons.size(), 1u);
-+    EXPECT_EQ(listener.end_reasons.back(), SendspinStreamEndReason::NATURAL);
++            const std::string stream_end = R"({"type":"stream/end","payload":{}})";
++            PlayerStreamParams unlisted = pcm_stream_params();
++            unlisted.sample_rate = 32000;
++            for (const Event event : row.events) {
++                switch (event) {
++                    case Event::STREAM_END:
++                        client.process_json_message(*conn, stream_end.data(), stream_end.size(), 0);
++                        break;
++                    case Event::REFUSED_START:
++                        impl.handle_stream_start({unlisted});
++                        break;
++                    case Event::REMOVED:
++                        client.apply_role_removals(conn.get(), role_mask_bit(SendspinRole::PLAYER));
++                        break;
++                    case Event::PLAYBACK_DROPPED:
++                        client.end_playback_streams(conn.get());
++                        break;
++                    case Event::CONNECTION_LOST:
++                        client.cleanup_connection_state(ALL_ROLES_MASK);
++                        break;
++                }
++            }
++            client.drain_inbox();
++
++            if (with_reason) {
++                EXPECT_EQ(reasons.reasons, row.reasons);
++            } else {
++                EXPECT_EQ(count.ends, static_cast<int>(row.reasons.size()));
++            }
++            (void)take_all(impl);
++            impl.sync_task->inbound().unbind();
++        }
++    }
 +}
 +
-+TEST(PlayerStreamEndReason, RoleRemovalIsReportedAsRoleRemoved) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->cleanup(SendspinStreamEndReason::ROLE_REMOVED);  // == apply_role_removals()
-+    pump_role_tick(*impl);
-+
-+    ASSERT_EQ(listener.end_reasons.size(), 1u);
-+    EXPECT_EQ(listener.end_reasons.back(), SendspinStreamEndReason::ROLE_REMOVED);
-+}
-+
-+TEST(PlayerStreamEndReason, ConnectionShutdownIsReportedAsDisconnected) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->cleanup(SendspinStreamEndReason::DISCONNECTED);  // == cleanup_connection_state()
-+    pump_role_tick(*impl);
-+
-+    ASSERT_EQ(listener.end_reasons.size(), 1u);
-+    EXPECT_EQ(listener.end_reasons.back(), SendspinStreamEndReason::DISCONNECTED);
-+}
-+
-+TEST(PlayerStreamEndReason, LegacyNoArgOverrideStillReceivesEveryEnd) {
-+    auto impl = make_impl();
-+    LegacyNoArgListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->cleanup(SendspinStreamEndReason::ROLE_REMOVED);
-+    pump_role_tick(*impl);
-+
-+    EXPECT_EQ(listener.ends, 1);
-+}
-+
-+// A seek (server stream/clear) on an active stream notifies the consumer exactly once, in order,
-+// and is NOT reported as a stream end: the stream stays open.
-+TEST(PlayerStreamEndReason, SeekClearNotifiesAndIsNotAStreamEnd) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->handle_stream_clear(gen);
-+    pump_role_tick(*impl);
-+
-+    EXPECT_EQ(listener.events, (std::vector<std::string>{"start", "clear"}));
-+    EXPECT_TRUE(listener.end_reasons.empty());
-+}
-+
-+// Ordering probe: a clear and an end queued in the same tick are delivered in FIFO arrival order
-+// and neither is lost or duplicated.
-+TEST(PlayerStreamEndReason, ClearThenEndIsDeliveredInArrivalOrder) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->handle_stream_clear(gen);
-+    impl->handle_stream_end(gen);
-+    pump_role_tick(*impl);
-+
-+    EXPECT_EQ(listener.events, (std::vector<std::string>{"start", "clear", "end"}));
-+    ASSERT_EQ(listener.end_reasons.size(), 1u);
-+    EXPECT_EQ(listener.end_reasons.back(), SendspinStreamEndReason::NATURAL);
-+}
-+
-+// Same-tick fencing: a natural end is queued and then the player role is removed before any tick
-+// drains. The removal's generation bump discards the queued natural end through the same epoch
-+// gate the client applies, so the consumer sees exactly ONE end and it is ROLE_REMOVED, never a
-+// natural end it might have finished.
-+TEST(PlayerStreamEndReason, SameTickNaturalThenRemovalYieldsOneRemovalEnd) {
-+    auto impl = make_impl();
-+    ReasonRecordingListener listener;
-+    impl->listener = &listener;
-+    const uint32_t gen = live_generation(*impl);
-+    start_active_stream(*impl, gen);
-+    impl->handle_stream_end(gen);                          // natural end queued first
-+    impl->cleanup(SendspinStreamEndReason::ROLE_REMOVED);  // removal before the tick drains
-+    pump_role_tick(*impl);
-+
-+    ASSERT_EQ(listener.end_reasons.size(), 1u) << "the fenced natural end was still delivered";
-+    EXPECT_EQ(listener.end_reasons.back(), SendspinStreamEndReason::ROLE_REMOVED);
-+    EXPECT_EQ(listener.events, (std::vector<std::string>{"start", "end"}));
-+}
-diff -ruN a/tests/test_role_deactivation.cpp b/tests/test_role_deactivation.cpp
+ // A server command the drain takes is applied only if it was admitted under the role's current
+ // generation: one stamped before a teardown (taken by a drain on the far side of it) is dropped,
+ // not applied after the stream it belonged to was torn down. The slot (event_state's
+diff --git a/tests/test_role_deactivation.cpp b/tests/test_role_deactivation.cpp
+index 3b1fba41900d32a17cee5ced4ed79ace615493c0..adda6e3b76b11bff89f500ffcc0b0e9167b67d58 100644
 --- a/tests/test_role_deactivation.cpp
 +++ b/tests/test_role_deactivation.cpp
-@@ -221,6 +221,8 @@
+@@ -236,6 +236,7 @@ TEST(RoleDeactivation, RemovedPlayerStopsTheStreamAndLeavesTheOtherRolesAlone) {
  
      ASSERT_TRUE(server->send_app_json(activate_json(R"(["visualizer@v1","metadata@v1"])")));
      pump_until(client, [&] { return player_listener.stream_ends == 1; });
-+    EXPECT_EQ(player_listener.last_stream_end_reason, SendspinStreamEndReason::ROLE_REMOVED)
-+        << "a removed role was reported as a natural end";
++    EXPECT_EQ(player_listener.last_end_reason, SendspinStreamEndReason::ROLE_REMOVED);
      EXPECT_FALSE(client.player()->impl_->sync_task->is_running())
          << "the sync task kept decoding a stream the activation removed";
+ 
+@@ -1021,6 +1022,9 @@ TEST(RoleDeactivation, DroppingPlaybackEndsThePlaybackStreams) {
+         });
+         pump_for(client, SETTLE_MS);
+         EXPECT_EQ(player_listener.stream_ends, 1);
++        EXPECT_EQ(player_listener.last_end_reason, row.stream_end_first
++                                                       ? SendspinStreamEndReason::NATURAL
++                                                       : SendspinStreamEndReason::ROLE_REMOVED);
+         EXPECT_EQ(visualizer_listener.stream_ends, 1);
+         EXPECT_TRUE(client.is_connected()) << "the ends came from a teardown, not the drop";
  
