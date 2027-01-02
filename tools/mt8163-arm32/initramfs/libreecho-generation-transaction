@@ -340,7 +340,16 @@ process_executable() {
 }
 
 service_probe() {
-    local feature=$1 service socket pidfile pid exe expected engine entry found controller
+    local feature=$1 service socket pidfile pid exe expected engine entry found controller voice_mode=local
+    case "$feature" in
+        stt|tts)
+            if [ -r "$CONFIG_FILE" ]; then
+                voice_mode=$($BB sed -n \
+                    's/.*"voice_pipeline_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                    "$CONFIG_FILE" | $BB head -n 1)
+            fi
+            ;;
+    esac
     case "$feature" in
         airplay2) service=airplayd; socket=$RUN_ROOT/libreecho/airplay.sock;;
         tts) service=ttsd; socket=$RUN_ROOT/libreecho/tts.sock;;
@@ -372,6 +381,14 @@ service_probe() {
             found=1
         done
         [ "$found" = 1 ] || fail service-engine-missing
+    elif [ "$voice_mode" = custom ]; then
+        # Custom STT/TTS run the boot-resident Wyoming clients, not the local
+        # payload daemons. verify_running authenticated the running boot image
+        # before reaching this probe (as for the AirPlay controller above).
+        controller=/usr/local/sbin/libreecho-$service-wyoming
+        regular "$controller" service-controller
+        [ -x "$controller" ] || fail service-controller-executable
+        process_executable "$pid" "$controller" "$(hash_state "$controller")"
     else
         process_executable "$pid" "$RUN_ROOT/libreecho/features/$feature/root/$(value "feature_${feature}_daemon_path" "$MANIFEST")" "$expected"
     fi
